@@ -1,0 +1,20 @@
+# CoMaR RViz topic presets (reference only; RViz configs use these values directly).
+
+turtlebot3:
+  fixed_frame: odom
+  rgb_topic: /camera/image_raw
+  depth_topic: /camera/depth/image_raw
+  odom_topic: /odom
+  path_topic: /viplanner/path/world_frame
+  scan_topic: /scan
+  cmd_vel_topic: /cmd_vel
+  robot_description_topic: /robot_description
+
+unitree_go2:
+  fixed_frame: world
+  rgb_topic: /camera/rgb/image_raw
+  depth_topic: /camera/depth/image_raw
+  odom_topic: /go2_base/odometry
+  path_topic: /viplanner/path/world_frame
+  stop_topic: /stop
+  cmd_vel_topic: /api/sport/request
