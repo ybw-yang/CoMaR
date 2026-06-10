@@ -3,9 +3,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import yaml
-
-_ROBOT_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_CONFIG = _ROBOT_ROOT / "config.yaml"
+from ament_index_python.packages import get_package_share_directory
 
 _raw_config: Optional[Dict[str, Any]] = None
 _loaded_config_path: Optional[Path] = None
@@ -13,7 +11,10 @@ _loaded_config_path: Optional[Path] = None
 
 def default_config_path() -> Path:
     override = os.environ.get("COMAR_ROBOT_CONFIG")
-    return Path(override) if override else _DEFAULT_CONFIG
+    if override:
+        return Path(override)
+    share_dir = Path(get_package_share_directory("robot_code"))
+    return share_dir / "config.yaml"
 
 
 def load_robot_config(config_path: Optional[os.PathLike] = None) -> Dict[str, Any]:

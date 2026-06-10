@@ -11,8 +11,8 @@ robot:
   robot_ip: "10.18.33.141"
 
 ros:
-  rgb_topic: "/camera/camera/color/image_raw"
-  depth_topic: "/camera/camera/aligned_depth_to_color/image_raw"
+  rgb_topic: "/camera/rgb/image_raw"
+  depth_topic: "/camera/depth/image_raw"
   odom_topic: "/go2_base/odometry"
   path_topic: "/viplanner/path/world_frame"
   stop_topic: "/stop"
