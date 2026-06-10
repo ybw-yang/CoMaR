@@ -54,6 +54,7 @@ from datetime import timedelta
 
 from vlnce_baselines.models.Policy_ViewSelection_ETP import Net
 from transformers import AutoTokenizer
+from vlnce_baselines.config.paths import get_path
 
 import cv2
 from scipy.spatial.transform import Rotation as R
@@ -86,9 +87,11 @@ class RLTrainer():
     
         self.policy = Net(config['MODEL'])
         
-        self.policy.net.vln_bert.feature_fields.load_state_dict(torch.load("/data/3dg-LF/3dff.pth"),strict=True)
+        self.policy.net.vln_bert.feature_fields.load_state_dict(
+            torch.load(get_path('feature_fields_3dff')), strict=True
+        )
 
-        self.tokenizer = AutoTokenizer.from_pretrained('bert_config/bert-base-uncased')
+        self.tokenizer = AutoTokenizer.from_pretrained(get_path('bert_config'))
 
         n_object_classes = 27
 
@@ -98,7 +101,7 @@ class RLTrainer():
 
         self.img_segmentor = torch.nn.DataParallel(self.img_segmentor)
 
-        checkpoint = torch.load("pretrained/segm.pt")
+        checkpoint = torch.load(get_path('segm'))
         self.img_segmentor.load_state_dict(checkpoint['models']['img_segm_model'])         
         self.img_segmentor.eval()
 
@@ -134,7 +137,7 @@ class RLTrainer():
         self.policy.net = torch.nn.DataParallel(self.policy.net.to(self.device),
             device_ids=[self.device], output_device=self.device)
             
-        ckpt_dict = self.load_checkpoint('pretrained/cwp_predictor.pth', map_location="cpu")           
+        ckpt_dict = self.load_checkpoint(get_path('cwp_predictor'), map_location="cpu")           
         b = [key for key in ckpt_dict["state_dict"].keys()]
         for key in b:
             if 'rgb_encoder' in key:
@@ -940,7 +943,7 @@ class RLTrainer():
                 waypoint_grid_maps = self.policy.net.module.waypoint_predictor(step_segm_occup_grid_maps).view(batch_size,1,map_config['grid_dim'][0],map_config['grid_dim'][1]).squeeze(1)
 
                 # 1. 定义保存路径 (建议放在循环外部，或者作为类的属性)
-                save_dir = "/home/houjiewen/g3d/Server_g3d/output/" # 你可以修改为你想要的路径
+                save_dir = self.config['PATHS']['output_dir']
                 if not os.path.exists(save_dir):
                     os.makedirs(save_dir)
                 for b in range(self.batch_size):     

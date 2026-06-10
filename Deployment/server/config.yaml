@@ -1,0 +1,43 @@
+# CoMaR deployment server configuration.
+# Paths may be relative to Deployment/server or absolute.
+
+server:
+  seed: 0
+  server_ip: "10.18.13.34"
+  robot_ip: "10.18.33.141"
+
+paths:
+  # Weights under /home/bowei/deployment (see README / Google Drive)
+  bert_config: /home/bowei/deployment/bert_config/bert-base-uncased
+  bert_config_rxr: /home/bowei/deployment/bert_config/xlm-roberta-base
+  clip: /home/bowei/deployment/pretrained/ViT-L-14-336px.pt
+  feature_fields_3dff: /home/bowei/deployment/pretrained/3dff.pth
+  segm: /home/bowei/deployment/pretrained/segm.pt
+  cwp_predictor: /home/bowei/deployment/pretrained/cwp_predictor.pth
+  resnet18: /home/bowei/deployment/pretrained/resnet18-f37072fd.pth
+  model_weights: /home/bowei/deployment/pretrained/model_step_100000.pt
+  ckpt: /home/bowei/deployment/pretrained/ckpt.iter51000.pth
+  output_dir: /home/bowei/CoMaR/Deployment/server/output
+
+model:
+  task_type: r2r
+  fix_lang_embedding: false
+  fix_pano_embedding: false
+  use_depth_embedding: true
+  use_sprels: true
+  merge_ghost: true
+  consume_ghost: true
+  spatial_output: false
+  rgb_encoder:
+    output_size: 768
+  visual_dim:
+    vis_hidden: 768
+    directional: 128
+  instruction_encoder:
+    bidirectional: true
+
+il:
+  max_traj_len: 50
+  max_text_len: 80
+  loc_noise: 0.25
+  back_algo: teleport

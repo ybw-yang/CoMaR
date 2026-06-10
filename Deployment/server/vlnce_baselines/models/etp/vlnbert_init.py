@@ -3,10 +3,11 @@ import torch
 
 def get_tokenizer(args):
     from transformers import AutoTokenizer
+    from vlnce_baselines.config.paths import get_path
     if args.dataset == 'rxr' or args.tokenizer == 'xlm':
-        cfg_name = 'bert_config/xlm-roberta-base'
+        cfg_name = get_path('bert_config_rxr')
     else:
-        cfg_name = 'bert_config/bert-base-uncased'
+        cfg_name = get_path('bert_config')
     tokenizer = AutoTokenizer.from_pretrained(cfg_name)
     return tokenizer
 
@@ -30,9 +31,9 @@ def get_vlnbert_models(config=None):
                  new_ckpt_weights[k] = v
     
     if config['task_type'] == 'r2r':
-        cfg_name = 'bert_config/bert-base-uncased'
+        cfg_name = config.get('bert_config', 'bert_config/bert-base-uncased')
     elif config['task_type'] == 'rxr':
-        cfg_name = 'bert_config/xlm-roberta-base'
+        cfg_name = config.get('bert_config_rxr', 'bert_config/xlm-roberta-base')
     vis_config = PretrainedConfig.from_pretrained(cfg_name)
 
     if config['task_type'] == 'rxr':

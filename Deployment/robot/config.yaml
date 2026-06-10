@@ -1,0 +1,22 @@
+# CoMaR robot-side deployment configuration.
+
+server:
+  # IP of the machine running Deployment/server/run.py (same LAN as the robot)
+  server_ip: "10.18.13.34"
+  port: 5000
+  process_path: "/process"
+
+robot:
+  # Optional: this robot's LAN IP (for logging / documentation)
+  robot_ip: "10.18.33.141"
+
+ros:
+  rgb_topic: "/camera/camera/color/image_raw"
+  depth_topic: "/camera/camera/aligned_depth_to_color/image_raw"
+  odom_topic: "/go2_base/odometry"
+  path_topic: "/viplanner/path/world_frame"
+  stop_topic: "/stop"
+
+sync:
+  queue_size: 50
+  slop: 0.1

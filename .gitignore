@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs and runtime output
+*.log
+Deployment/server/output/
+**/logs/
+**/tb/
+**/runs/
+
+# Downloaded model weights (keep out of repo; use config.yaml paths)
+Deployment/server/pretrained/
+Deployment/server/bert_config/
+*.pth
+*.pt
+*.ckpt
+*.bin
+*.safetensors
+
+# ROS2 colcon workspace artifacts (if built inside repo)
+install/
+log/
+
+# Local config overrides (optional per-machine settings)
+**/config.local.yaml
+**/config.local.yml
+
+# Habitat source checkout (installed via scripts/install_habitat.sh)
+habitat-lab*/

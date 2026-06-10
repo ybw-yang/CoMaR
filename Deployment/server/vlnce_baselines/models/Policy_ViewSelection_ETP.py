@@ -7,7 +7,6 @@ import torch.nn.functional as F
 
 
 from vlnce_baselines.models.etp.vlnbert_init import get_vlnbert_models
-from vlnce_baselines.common.aux_losses import AuxLosses
 
 from vlnce_baselines.models.encoders.resnet_encoders import (
     TorchVisionResNet50,
@@ -64,7 +63,7 @@ class ETP(nn.Module):
 
         self.space_pool_depth = nn.Sequential(nn.AdaptiveAvgPool2d((1,1)), nn.Flatten(start_dim=2))
         
-        self.rgb_encoder = CLIPEncoder('/data/3dg-LF/ViT-L-14-336px.pt',self.device)
+        self.rgb_encoder = CLIPEncoder(model_config['clip_path'], self.device)
         # self.feature_fields = Feature_Fields(batch_size=1, device=self.device, mode='habitat',camera_intrinsic=None, bev=True) # Initialize the feature fields
         self.space_pool_rgb = nn.Sequential(nn.AdaptiveAvgPool2d((1,1)), nn.Flatten(start_dim=2))
         

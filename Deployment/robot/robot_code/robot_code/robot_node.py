@@ -9,7 +9,7 @@ import message_filters
 
 from sensor_msgs.msg import Image
 from nav_msgs.msg import Odometry, Path
-from std_msgs.msg import String, Int8
+from std_msgs.msg import Int8
 from std_msgs.msg import Header
 from geometry_msgs.msg import PoseStamped
 
@@ -20,26 +20,28 @@ import json
 import base64
 import threading
 
+from robot_code.config_loader import build_server_url, default_config_path, load_robot_config
+
 
 class VLNNode(Node):
-    def __init__(self):
+    def __init__(self, config_path=None):
         super().__init__('data_collector_node')
 
-        # --- 服务端地址 ---
-        self.server_url = "http://118.180.19.242:5000/process"
+        self.config = load_robot_config(config_path)
+        ros_cfg = self.config["ros"]
+        sync_cfg = self.config["sync"]
 
-        # --- CV Bridge ---
+        self.server_url = build_server_url(self.config)
+        robot_ip = self.config.get("robot", {}).get("robot_ip", "unknown")
+
         self.bridge = CvBridge()
 
-        # --- 发布者 ---
-        self.path_pub = self.create_publisher(Path, '/viplanner/path/world_frame', 1)
-        self.stop_pub = self.create_publisher(Int8, '/stop', 1)
+        self.path_pub = self.create_publisher(Path, ros_cfg["path_topic"], 1)
+        self.stop_pub = self.create_publisher(Int8, ros_cfg["stop_topic"], 1)
 
-
-        # --- 订阅 Topic ---
-        rgb_topic = '/camera/camera/color/image_raw'
-        depth_topic = '/camera/camera/aligned_depth_to_color/image_raw'
-        odom_topic = '/go2_base/odometry'
+        rgb_topic = ros_cfg["rgb_topic"]
+        depth_topic = ros_cfg["depth_topic"]
+        odom_topic = ros_cfg["odom_topic"]
 
         self.get_logger().info(f"Subscribing to: {rgb_topic}, {depth_topic}, {odom_topic}")
 
@@ -50,8 +52,8 @@ class VLNNode(Node):
         # --- 时间同步 ---
         self.ts = message_filters.ApproximateTimeSynchronizer(
             [self.sub_rgb, self.sub_depth, self.sub_odom],
-            queue_size=50,
-            slop=0.1,
+            queue_size=int(sync_cfg.get("queue_size", 50)),
+            slop=float(sync_cfg.get("slop", 0.1)),
             allow_headerless=False
         )
         self.ts.registerCallback(self.sync_store_callback)
@@ -66,17 +68,15 @@ class VLNNode(Node):
         self.request_in_flight = False  # 是否有 HTTP 请求在等待响应
         self.pending_send = False       # 等待期间是否有新数据到来
 
-        self.get_logger().info(f"Node Initialized. Target Server: {self.server_url}")
+        self.get_logger().info(f"Robot IP (config): {robot_ip}")
+        self.get_logger().info(f"Target Server: {self.server_url}")
 
     def publish_path(self, waypoints, header=Header()):
         path_msg = Path()
         path_msg.header.stamp = header.stamp
         path_msg.header.frame_id = 'world'
-        import time
-        t0 = time.perf_counter()
         for waypoint in waypoints:
             pose = PoseStamped()
-            # self.get_logger().info(waypoints)
             pose.pose.position.x = float(waypoint[0])
             pose.pose.position.y = float(waypoint[1])
             pose.pose.position.z = float(waypoint[2])
@@ -90,10 +90,6 @@ class VLNNode(Node):
         if not isinstance(result_data, dict):
             return None
 
-        time_step = None
-        status = None
-        subgoal = None
-        # self.get_logger().info(f"Result Data: {result_data}")
         waypoints = result_data["subgoal"]['position']
         time_step = result_data["timestamp"]
         status = result_data["status"]
@@ -242,8 +238,16 @@ class VLNNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = VLNNode()
+    parser = argparse.ArgumentParser(description="CoMaR robot deployment node")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help=f"Path to robot config.yaml (default: {default_config_path()})",
+    )
+    cli_args, ros_args = parser.parse_known_args(args)
+
+    rclpy.init(args=ros_args)
+    node = VLNNode(config_path=cli_args.config)
     try:
         # 这里用普通 spin 就够了（HTTP 在独立线程，不会阻塞回调）
         rclpy.spin(node)

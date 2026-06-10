@@ -7,8 +7,7 @@ from transformers import AutoTokenizer, AutoModelForMaskedLM, CLIPModel, CLIPPro
 
 from vlnce_baselines.pret_utils.mask import get_causal_mask
 from vlnce_baselines.models.etp.vilmodel_cmt import BertIntermediate, BertOutput
-
-config = BertModel.config_class.from_pretrained("/home/houjiewen/g3d/Server_g3d/bert_config/bert-base-uncased")
+from vlnce_baselines.config.paths import get_bert_config
 
 # BertLayerNorm = torch.nn.LayerNorm
 
@@ -334,8 +333,8 @@ class PRET(nn.Module):
             nn.Linear(512, 1)
         )
 
-        self.fuse_self_att = BertAttention(config)
-        self.cross_modal_fuse = X_Layer(config)
+        self.fuse_self_att = BertAttention(get_bert_config())
+        self.cross_modal_fuse = X_Layer(get_bert_config())
         self.fuse_head = nn.Sequential(
             nn.Linear(self.hidden_dim, 512),
             nn.ReLU(),

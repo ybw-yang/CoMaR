@@ -29,20 +29,128 @@ git clone [https://github.com/thomgrand/torch_kdtree](https://github.com/thomgra
 cd torch_kdtree
 git submodule init
 git submodule update
-pip3 install .
 
+export CUDA_HOME=$CONDA_PREFIX CC=/usr/bin/gcc-11 CXX=/usr/bin/g++-11 CUDAHOSTCXX=/usr/bin/g++-11 CPLUS_INCLUDE_PATH=$CONDA_PREFIX/include
+pip install . --no-build-isolation
 ```
 
 #### 3. Install `tinycudann` (Required for g3D-LF):
 For faster multi-layer perceptrons (MLPs) in g3D-LF, install `tinycudann` from [tiny-cuda-nn](https://github.com/NVlabs/tiny-cuda-nn):
 
 ```bash
-pip3 install git+[https://github.com/NVlabs/tiny-cuda-nn/#subdirectory=bindings/torch](https://github.com/NVlabs/tiny-cuda-nn/#subdirectory=bindings/torch)
+export CUDA_HOME=$CONDA_PREFIX TCNN_CUDA_ARCHITECTURES=80 CC=/usr/bin/gcc-11 CXX=/usr/bin/g++-11 CUDAHOSTCXX=/usr/bin/g++-11 MAX_JOBS=2
+pip3 install git+https://github.com/NVlabs/tiny-cuda-nn/#subdirectory=bindings/torch --no-build-isolation
 
 ```
 
-#### 4. Download Checkpoints
-Download the required model checkpoints from our [Google Drive](https://drive.google.com/drive/folders/1WDvmWeZ6c4uPqaGEGufvSfigFh7che4u?usp=drive_link).
+#### 4. Download Models
+
+All CoMaR-specific weights are hosted on [Google Drive](https://drive.google.com/drive/folders/1WDvmWeZ6c4uPqaGEGufvSfigFh7che4u?usp=drive_link). The `3dff.pth` 3D feature-field weights are **not** in that Drive folder; fetch them from the [g3D-LF Hugging Face dataset](https://huggingface.co/datasets/MrZihanWang/g3D-LF). CLIP weights come from OpenAI.
+
+Set a local root directory first (used by the commands below):
+
+```bash
+export MODEL_ROOT="${HOME}/deployment"
+mkdir -p "$MODEL_ROOT/pretrained"
+```
+
+##### 4.1 CoMaR checkpoints and BERT configs (Google Drive)
+
+Download the full release folder (`pretrained/`, `bert_config/`, and evaluation checkpoints):
+
+```bash
+pip install -U gdown
+
+gdown --folder "https://drive.google.com/drive/folders/1WDvmWeZ6c4uPqaGEGufvSfigFh7che4u" -O "$MODEL_ROOT"
+```
+
+Expected layout after download:
+
+```text
+$MODEL_ROOT/
+├── bert_config/
+│   ├── bert-base-uncased/          # R2R tokenizer & BERT config
+│   └── xlm-roberta-base/           # RxR tokenizer & config (optional)
+└── pretrained/
+    ├── model_step_100000.pt        # VLN-BERT backbone weights
+    ├── ckpt.iter51000.pth          # CoMaR deployment / eval checkpoint
+    ├── 3dff.pth                    # 3D feature fields (g3D-LF / deployment)
+    ├── segm.pt                     # Semantic segmentation model
+    ├── cwp_predictor.pth           # Cross-view waypoint predictor
+    └── resnet18-f37072fd.pth       # ResNet-18 backbone for map heads (may be included)
+```
+
+For **VLN-CE simulation evaluation**, copy the corresponding evaluation checkpoints from the Google Drive folder into the checkpoint paths referenced by the ETPNav / g3D-LF config files (see each baseline's `vlnce_baselines/config/`).
+
+##### 4.2 3D feature fields: `3dff.pth` (Hugging Face, required for deployment & g3D-LF)
+
+`3dff.pth` is **not** included in the CoMaR Google Drive `Deployment/pretrained/` folder. Download it from the official g3D-LF dataset:
+
+```bash
+pip install -U "huggingface_hub[cli]"
+
+huggingface-cli download MrZihanWang/g3D-LF 3dff.pth \
+  --local-dir "$MODEL_ROOT/pretrained" \
+  --local-dir-use-symlinks False
+```
+
+Alternative with `wget`:
+
+```bash
+wget -c -O "$MODEL_ROOT/pretrained/3dff.pth" \
+  "https://huggingface.co/datasets/MrZihanWang/g3D-LF/resolve/main/3dff.pth"
+```
+
+##### 4.3 CLIP ViT-L/14@336px (OpenAI, required for deployment & g3D-LF)
+
+Not included in the Google Drive bundle. Download the official OpenAI CLIP weights:
+
+```bash
+wget -c -O "$MODEL_ROOT/pretrained/ViT-L-14-336px.pt" \
+  "https://openaipublic.azureedge.net/clip/models/3035c92b350959924f9f00213499208652fc7ea050643e8b385c2dac08641f02/ViT-L-14-336px.pt"
+```
+
+Alternative with `curl`:
+
+```bash
+curl -L -C - -o "$MODEL_ROOT/pretrained/ViT-L-14-336px.pt" \
+  "https://openaipublic.azureedge.net/clip/models/3035c92b350959924f9f00213499208652fc7ea050643e8b385c2dac08641f02/ViT-L-14-336px.pt"
+```
+
+##### 4.4 ResNet-18 ImageNet weights (PyTorch, if missing)
+
+If `resnet18-f37072fd.pth` is not present under `$MODEL_ROOT/pretrained/`, fetch it from the official PyTorch model zoo:
+
+```bash
+wget -c -O "$MODEL_ROOT/pretrained/resnet18-f37072fd.pth" \
+  "https://download.pytorch.org/models/resnet18-f37072fd.pth"
+```
+
+##### 4.5 Deployment server file checklist
+
+The real-world server (`Deployment/server/run.py`) expects the following files (configured in `Deployment/server/config.yaml`):
+
+| Config key | File | Source |
+|------------|------|--------|
+| `bert_config` | `bert_config/bert-base-uncased/` | Google Drive → `Deployment/bert_config/` |
+| `bert_config_rxr` | `bert_config/xlm-roberta-base/` | Google Drive → `Deployment/bert_config/` (RxR only) |
+| `clip` | `pretrained/ViT-L-14-336px.pt` | OpenAI (Section 4.3) |
+| `feature_fields_3dff` | `pretrained/3dff.pth` | Hugging Face g3D-LF (Section 4.2) |
+| `segm` | `pretrained/segm.pt` | Google Drive → `Deployment/pretrained/` |
+| `cwp_predictor` | `pretrained/cwp_predictor.pth` | Google Drive → `Deployment/pretrained/` |
+| `resnet18` | `pretrained/resnet18-f37072fd.pth` | Google Drive or PyTorch (Section 4.4) |
+| `model_weights` | `pretrained/model_step_100000.pt` | Google Drive → `Deployment/pretrained/` |
+| `ckpt` | `pretrained/ckpt.iter51000.pth` | Google Drive → `Deployment/pretrained/` |
+
+Point `Deployment/server/config.yaml` to your local paths, for example:
+
+```yaml
+paths:
+  bert_config: /path/to/deployment/bert_config/bert-base-uncased
+  clip: /path/to/deployment/pretrained/ViT-L-14-336px.pt
+  feature_fields_3dff: /path/to/deployment/pretrained/3dff.pth
+  # ... (see config.yaml for the full list)
+```
 
 
 ## Evaluation
@@ -77,13 +185,15 @@ Please make sure that the robot and the remote server are connected to the same 
 
 ### Server Setup
 
-First, download the `pretrained` and `bert_config` folders from our [Google Drive](https://drive.google.com/drive/folders/1WDvmWeZ6c4uPqaGEGufvSfigFh7che4u?usp=drive_link). These folders contain the CoMaR model checkpoint and other required parameters for real-world deployment.
+Download all required models first (see **Section 4. Download Models** above), then point `Deployment/server/config.yaml` to your local `MODEL_ROOT`.
 
-Then run the server-side code:
+Run the server-side code:
 
 ```bash
 cd Deployment/server
 python3 run.py
+# or use a custom config file:
+python3 run.py --config /path/to/config.yaml
 ```
 
 ### Robot Setup
@@ -93,15 +203,29 @@ The Robot directory contains two ROS2 packages:
 * robot_code: communicates with the remote server to obtain real-time subgoals and sends them to the path-following module.
 * path_following: converts the received subgoals into low-level execution commands for the Unitree Go2 robot.
 
-Create a ROS2 workspace on the robot, copy the two packages into the workspace, and build them. Before running the robot-side code, set the server IP address in robot_node.py to the IP address of the remote server within the LAN.
+Create a ROS2 workspace on the robot, copy the two packages into the workspace, and build them.
+
+Configure network and ROS topics in `Deployment/robot/config.yaml`:
+
+```yaml
+server:
+  server_ip: "10.18.13.34"   # IP of the machine running Deployment/server/run.py
+  port: 5000
+  process_path: "/process"
+
+robot:
+  robot_ip: "10.18.33.141"   # optional, this robot's LAN IP
+```
 
 Then launch the robot-side modules:
 
 ```bash
 source install/setup.bash
-ros2 run robot_code robot_node
+ros2 run robot_code robot_node -- --config /path/to/Deployment/robot/config.yaml
 ros2 launch path_following path_following.launch.py
 ```
+
+You can also set `COMAR_ROBOT_CONFIG=/path/to/config.yaml` instead of passing `--config`.
 
 ## Acknowledgements
 Our code is based on [g3D-LF](https://github.com/MrZihan/g3D-LF), [PRET](https://github.com/iSEE-Laboratory/VLN-PRET) and [ETPNav](https://github.com/MarSaKi/ETPNav). Thanks for their great works!

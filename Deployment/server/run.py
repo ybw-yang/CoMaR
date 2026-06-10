@@ -6,46 +6,23 @@ import os
 import numpy as np
 import torch
 
+from vlnce_baselines.config.paths import build_trainer_config
+
 import vlnce_baselines  # noqa: F401
 
-from transformers import PretrainedConfig
-from typing import List
 from vlnce_baselines.ss_trainer_ETP import RLTrainer
 
-# os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 
 def main():
-    config={
-        'SEED':0,
-        'Server_IP':'192.168.101.75',
-        'Robot_IP':'192.168.101.195',
-        'MODEL':{
-              'task_type': 'r2r',              
-              'pretrained_path': 'pretrained/model_step_100000.pt',
-              'fix_lang_embedding': False,
-              'fix_pano_embedding': False,
-              'use_depth_embedding': True,
-              'use_sprels': True,
-              'merge_ghost': True,
-              'consume_ghost': True,
-              'spatial_output': False,
-              'RGB_ENCODER':
-                {'output_size': 768},   
-              'VISUAL_DIM':{
-                'vis_hidden': 768,
-                'directional': 128},
-              'INSTRUCTION_ENCODER':{
-                'bidirectional': True},
-            },
-        'IL':{
-              'ckpt_to_load': 'pretrained/ckpt.iter51000.pth',
-              'max_traj_len': 50,
-              'max_text_len': 80,
-              'loc_noise': 0.25,
-              'back_algo': 'teleport',
-            #   'back_algo': 'control'
-            },
-        }
+    parser = argparse.ArgumentParser(description="CoMaR deployment server")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to config.yaml (default: Deployment/server/config.yaml)",
+    )
+    args = parser.parse_args()
+
+    config = build_trainer_config(args.config)
     run_exp(config)
 
 
@@ -59,21 +36,15 @@ def run_exp(config) -> None:
     if torch.cuda.is_available():
         torch.set_num_threads(1)
 
-    # instruction = 'go forward down the hallway and turn right at the green plant.'
-    # instruction = 'go forward and turn left, stop besides the table.'
-    # instruction = 'go forward, turn right go to the green chair.'
-    # instruction = 'go forward, turn right go to the green chair, and turn right to find the wight table.'
-    # instruction = 'go forward down the hallway, turn right at the green plant.'
-
-    # instruction = 'go forward down the hallway and turn right at the green plant, go forward to find the green chair.'
-
-    instruction = 'go forward down the hallway towards the plant and find the green chair after finding two green plants along the side of the hallway.'
-
-
+    instruction = (
+        'go forward down the hallway towards the plant and find the green chair '
+        'after finding two green plants along the side of the hallway.'
+    )
 
     trainer = RLTrainer(config)
     trainer._initialize_policy(config=config, load_from_ckpt=True)
-    trainer.rollout('eval',instruction)
+    trainer.rollout('eval', instruction)
+
 
 if __name__ == "__main__":
     main()
