@@ -84,6 +84,7 @@ def build_trainer_config(config_path: Optional[os.PathLike] = None) -> Dict[str,
         "Server_IP": server["server_ip"],
         "Robot_IP": server["robot_ip"],
         "FASTAPI_PORT": int(server.get("port", 5000)),
+        "COMM_DEBUG": bool(server.get("comm_debug", False)),
         "DEPLOYMENT": {
             "reuse_spatial_memory": deployment.get("reuse_spatial_memory", True),
             "skip_observe_when_reusing": deployment.get("skip_observe_when_reusing", True),

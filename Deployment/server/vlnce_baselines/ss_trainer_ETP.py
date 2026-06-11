@@ -164,6 +164,21 @@ class RLTrainer():
             description="Natural-language navigation instruction from robot client",
         )
 
+    def _comm_debug_enabled(self) -> bool:
+        return bool(self.config.get("COMM_DEBUG", False))
+
+    def _comm_log(self, message: str) -> None:
+        if self._comm_debug_enabled():
+            print(f"[Comm] {message}")
+
+    def _summarize_subgoal(self, subgoal: Any) -> str:
+        if not isinstance(subgoal, dict):
+            return str(subgoal)[:120]
+        pts = subgoal.get("position")
+        if isinstance(pts, list) and len(pts) >= 2:
+            return f"start={pts[0]}, goal={pts[1]}"
+        return str(subgoal)[:120]
+
     def _init_fastapi(self):
         """
         适配发送端:
@@ -187,15 +202,35 @@ class RLTrainer():
         # ---- latest subgoal cache (optional) ----
         self._subgoal_lock = threading.Lock()
         self._latest_subgoal: Optional[dict] = None
+        self._comm_seq = 0
 
         @self.app.post("/process")
         def process(req: RLTrainer.ProcessRequest):
+            self._comm_seq += 1
+            req_id = self._comm_seq
+            t0 = time.monotonic()
+
+            instr_preview = (req.instruction or "")[:80]
+            if req.instruction and len(req.instruction) > 80:
+                instr_preview += "..."
+            pos = req.odometry.get("position", {})
+            self._comm_log(
+                f"RX #{req_id} ts={req.timestamp} "
+                f"rgb_b64={len(req.rgb_image)}B depth_b64={len(req.depth_image)}B "
+                f"odom=({pos.get('x', 0):.3f},{pos.get('y', 0):.3f},{pos.get('z', 0):.3f}) "
+                f"instr={'<none>' if not req.instruction else repr(instr_preview)}"
+            )
+
             # 1) decode images + odom -> location
             try:
                 rgb_np = self._decode_rgb_b64(req.rgb_image)
                 depth_np = self._decode_depth_b64(req.depth_image)
                 location = self._odom_to_location(req.odometry)
+                self._comm_log(
+                    f"DECODE #{req_id} rgb={rgb_np.shape} depth={depth_np.shape}"
+                )
             except Exception as e:
+                self._comm_log(f"ERR #{req_id} decode failed: {e}")
                 return {"timestamp": req.timestamp, "status": "error", "error": str(e)}
 
             # 2) register this request's response waiter
@@ -215,6 +250,7 @@ class RLTrainer():
                     "instruction": req.instruction,
                 }
                 self._obs_event.set()
+            self._comm_log(f"WAIT #{req_id} rollout processing...")
 
             # 4) block until rollout publishes a response
             resp_event.wait()  # 发送端 timeout=None，这里也不主动超时
@@ -230,6 +266,13 @@ class RLTrainer():
             if payload is None:
                 payload = {"timestamp": req.timestamp, "status": "error", "error": "empty response"}
 
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            status = payload.get("status", "unknown")
+            subgoal_summary = self._summarize_subgoal(payload.get("subgoal"))
+            self._comm_log(
+                f"TX #{req_id} status={status} elapsed={elapsed_ms:.1f}ms "
+                f"subgoal={subgoal_summary}"
+            )
             return payload
 
         # 端口默认对齐你的发送端
@@ -420,6 +463,14 @@ class RLTrainer():
                     payload["timestamp"] = self._pending_timestamp
                 self._pending_resp_payload = deepcopy(payload)
                 self._pending_resp_event.set()
+                self._comm_log(
+                    f"REPLY ts={payload['timestamp']} status={status} "
+                    f"subgoal={self._summarize_subgoal(subgoal)}"
+                )
+            elif self._comm_debug_enabled():
+                self._comm_log(
+                    f"REPLY skipped (no pending HTTP request) status={status}"
+                )
 
     # ===================== FastAPI BRIDGE END =====================
 
@@ -892,6 +943,7 @@ class RLTrainer():
             # agent's current position and heading
                 observe_environment += 1
                 cur_location_world = None
+                skip_planning_step = False
                 for ob_i in range(batch_size):
                 
                     # FastAPI for receiving rgb, depth, location, instruction
@@ -910,7 +962,8 @@ class RLTrainer():
                             status="waiting_instruction",
                             timestamp=ts,
                         )
-                        continue
+                        skip_planning_step = True
+                        break
 
                     print(f"Current world coordinate: {location['position']}")
                     cur_location_world=np.array([location['position']['x'], location['position']['y'], location['position']['z']])
@@ -938,6 +991,9 @@ class RLTrainer():
                             policy_net.vln_bert.feature_fields.reset(batch_size)
                             self._spatial_memory_initialized = True
                             print("[Spatial] Initialized feature fields and semantic grid.")
+
+                if skip_planning_step:
+                    continue
 
                 policy_net.action_step = stepk + 1
                 policy_net.positions = positions

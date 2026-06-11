@@ -1,6 +1,7 @@
 import argparse
 import os
 import sys
+import time
 sys.path.append(f'{os.environ["HOME"]}/anaconda3/envs/viplanner/lib/python3.8/site-packages/')
 
 
@@ -68,6 +69,8 @@ class VLNNode(Node):
         self.request_in_flight = False  # 是否有 HTTP 请求在等待响应
         self.pending_send = False       # 等待期间是否有新数据到来
         self.current_instruction = ""
+        self.comm_debug = bool(self.config.get("debug", {}).get("comm_debug", False))
+        self._comm_seq = 0
 
         instruction_topic = ros_cfg.get("instruction_topic", "/vln/instruction")
         self.create_subscription(
@@ -77,6 +80,20 @@ class VLNNode(Node):
         self.get_logger().info(f"Robot IP (config): {robot_ip}")
         self.get_logger().info(f"Instruction topic: {instruction_topic}")
         self.get_logger().info(f"Target Server: {self.server_url}")
+        if self.comm_debug:
+            self.get_logger().info("Communication debug logging enabled ([Comm]).")
+
+    def _comm_log(self, message: str) -> None:
+        if self.comm_debug:
+            self.get_logger().info(f"[Comm] {message}")
+
+    def _instruction_preview(self, text: str) -> str:
+        if not text:
+            return "<none>"
+        preview = text[:80]
+        if len(text) > 80:
+            preview += "..."
+        return repr(preview)
 
     def publish_path(self, waypoints, header=Header()):
         path_msg = Path()
@@ -127,7 +144,7 @@ class VLNNode(Node):
             # 若正在等待响应，只标记“有新数据”
             if self.request_in_flight:
                 self.pending_send = True
-                # self.get_logger().info("New data arrived while request in flight; marked for pending send.")
+                self._comm_log("Buffered new observation while HTTP request in flight.")
             else:
                 # 没有在途请求：立刻发
                 start_send = True
@@ -181,18 +198,46 @@ class VLNNode(Node):
                 "instruction": instruction or None,
             }
 
-            self.get_logger().info(f"Sending request to {self.server_url} at {timestamp_str}...")
+            self._comm_seq += 1
+            req_id = self._comm_seq
+            pos = odom_dict["position"]
+            self._comm_log(
+                f"TX #{req_id} -> {self.server_url} ts={timestamp_str} "
+                f"rgb={cv_rgb.shape[1]}x{cv_rgb.shape[0]} jpg={len(rgb_encoded)}B "
+                f"depth={cv_depth.shape[1]}x{cv_depth.shape[0]} png={len(depth_encoded)}B "
+                f"odom=({pos['x']:.3f},{pos['y']:.3f},{pos['z']:.3f}) "
+                f"instr={self._instruction_preview(instruction)}"
+            )
 
-            # 按你要求：等待响应（不设超时）
+            t0 = time.monotonic()
             response = requests.post(self.server_url, json=payload, timeout=None)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
 
             msg = Int8()
             msg.data = 0
 
             if response.status_code == 200:
                 result_data = response.json()
-                waypoints, status, _ = self._extract_subgoal(result_data)
-                self.get_logger().info(f"Status: {status}.")
+                status = result_data.get("status", "unknown")
+                self._comm_log(
+                    f"RX #{req_id} http=200 elapsed={elapsed_ms:.1f}ms status={status}"
+                )
+                if status == "error":
+                    self.get_logger().error(
+                        f"Server error: {result_data.get('error', 'unknown')}"
+                    )
+                    return
+
+                extracted = self._extract_subgoal(result_data)
+                if extracted is None:
+                    self.get_logger().warn(f"Invalid server response: {result_data}")
+                    return
+
+                waypoints, status, resp_ts = extracted
+                if status not in ("waiting_instruction", "keep_subgoal"):
+                    self._comm_log(
+                        f"RX #{req_id} subgoal={waypoints} resp_ts={resp_ts}"
+                    )
                 if status == "waiting_instruction":
                     self.get_logger().info(
                         "Server waiting for instruction. "
@@ -219,10 +264,15 @@ class VLNNode(Node):
                         "Task finished. Publish a new instruction to start the next task."
                     )
             else:
-                self.get_logger().warn(f"Server returned stop code: {response.status_code}")
+                self._comm_log(
+                    f"RX #{req_id} http={response.status_code} "
+                    f"elapsed={elapsed_ms:.1f}ms body={response.text[:200]}"
+                )
+                self.get_logger().warn(f"Server returned status code: {response.status_code}")
 
         except requests.exceptions.RequestException as e:
             self.get_logger().error(f"HTTP Request failed: {e}")
+            self._comm_log(f"ERR #{self._comm_seq} request failed: {e}")
         except Exception as e:
             self.get_logger().error(f"Error processing data: {str(e)}")
         finally:
@@ -243,6 +293,7 @@ class VLNNode(Node):
                 resend = True
 
         if resend:
+            self._comm_log("Resending latest observation after previous request finished.")
             self._spawn_http_thread()
 
     # =========================

@@ -6,6 +6,8 @@ server:
   server_ip: "10.18.13.34"
   robot_ip: "10.18.33.141"
   port: 5000
+  # Log HTTP /process request and response details ([Comm] prefix).
+  comm_debug: true
 
 # RGB camera intrinsics for deployment (raw image size + focal lengths in pixels).
 # Example for 640x480: fx=606.53, fy=321.41

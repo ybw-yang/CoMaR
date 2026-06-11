@@ -13,7 +13,7 @@ robot:
 ros:
   rgb_topic: "/camera/rgb/image_raw"
   depth_topic: "/camera/depth/image_raw"
-  odom_topic: "/go2_base/odometry"
+  odom_topic: "/odom"
   path_topic: "/viplanner/path/world_frame"
   stop_topic: "/stop"
   instruction_topic: "/vln/instruction"
@@ -21,3 +21,7 @@ ros:
 sync:
   queue_size: 50
   slop: 0.1
+
+debug:
+  # Log HTTP payload summary and round-trip timing ([Comm] prefix).
+  comm_debug: true
