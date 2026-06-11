@@ -5,6 +5,23 @@ server:
   seed: 0
   server_ip: "10.18.13.34"
   robot_ip: "10.18.33.141"
+  port: 5000
+
+# RGB camera intrinsics for deployment (raw image size + focal lengths in pixels).
+# Example for 640x480: fx=606.53, fy=321.41
+# Example for 1280x720: fx=909.80, fy=642.11
+camera:
+  fx: 606.53
+  fy: 321.41
+  width: 640
+  height: 480
+
+# Cross-episode spatial memory for continuous deployment in the same environment.
+deployment:
+  # Keep SemanticGrid + 3D feature fields between instructions; reset GraphMap each task.
+  reuse_spatial_memory: true
+  # Skip the initial observe_rotate phase when spatial memory already exists.
+  skip_observe_when_reusing: true
 
 paths:
   # Weights under /home/bowei/deployment (see README / Google Drive)

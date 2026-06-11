@@ -36,10 +36,9 @@ def run_exp(config) -> None:
     if torch.cuda.is_available():
         torch.set_num_threads(1)
 
-    instruction = (
-        'go forward down the hallway towards the plant and find the green chair '
-        'after finding two green plants along the side of the hallway.'
-    )
+    # Leave empty to receive instructions from the robot client via ROS -> HTTP.
+    # Or set a default instruction here for testing without ROS.
+    instruction = ""
 
     trainer = RLTrainer(config)
     trainer._initialize_policy(config=config, load_from_ckpt=True)

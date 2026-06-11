@@ -10,8 +10,7 @@ import message_filters
 
 from sensor_msgs.msg import Image
 from nav_msgs.msg import Odometry, Path
-from std_msgs.msg import Int8
-from std_msgs.msg import Header
+from std_msgs.msg import Header, Int8, String
 from geometry_msgs.msg import PoseStamped
 
 import cv2
@@ -68,8 +67,15 @@ class VLNNode(Node):
 
         self.request_in_flight = False  # 是否有 HTTP 请求在等待响应
         self.pending_send = False       # 等待期间是否有新数据到来
+        self.current_instruction = ""
+
+        instruction_topic = ros_cfg.get("instruction_topic", "/vln/instruction")
+        self.create_subscription(
+            String, instruction_topic, self.instruction_callback, 10
+        )
 
         self.get_logger().info(f"Robot IP (config): {robot_ip}")
+        self.get_logger().info(f"Instruction topic: {instruction_topic}")
         self.get_logger().info(f"Target Server: {self.server_url}")
 
     def publish_path(self, waypoints, header=Header()):
@@ -96,6 +102,15 @@ class VLNNode(Node):
         status = result_data["status"]
 
         return waypoints, status, time_step
+
+    def instruction_callback(self, msg: String):
+        text = msg.data.strip()
+        with self._lock:
+            self.current_instruction = text
+        if text:
+            self.get_logger().info(f"Received instruction: {text}")
+        else:
+            self.get_logger().warn("Received empty instruction; ignored.")
 
     # =========================
     # 1) 同步回调：更新缓存 + 触发发送
@@ -135,6 +150,7 @@ class VLNNode(Node):
             rgb_msg = self.latest_rgb
             depth_msg = self.latest_depth
             odom_msg = self.latest_odom
+            instruction = self.current_instruction
 
         # 防御式检查
         if rgb_msg is None or depth_msg is None or odom_msg is None:
@@ -161,7 +177,8 @@ class VLNNode(Node):
                 "timestamp": timestamp_str,
                 "rgb_image": rgb_base64,
                 "depth_image": depth_base64,
-                "odometry": odom_dict
+                "odometry": odom_dict,
+                "instruction": instruction or None,
             }
 
             self.get_logger().info(f"Sending request to {self.server_url} at {timestamp_str}...")
@@ -176,7 +193,12 @@ class VLNNode(Node):
                 result_data = response.json()
                 waypoints, status, _ = self._extract_subgoal(result_data)
                 self.get_logger().info(f"Status: {status}.")
-                if status == "keep_subgoal":
+                if status == "waiting_instruction":
+                    self.get_logger().info(
+                        "Server waiting for instruction. "
+                        "Publish to instruction topic to start navigation."
+                    )
+                elif status == "keep_subgoal":
                     self.get_logger().info("Status indicates to keep current subgoal; not publishing new path.")
                 elif status == "observe_rotate":
                     msg.data = 1
@@ -191,7 +213,11 @@ class VLNNode(Node):
                 elif status == "stop":
                     msg.data = 2
                     self.stop_pub.publish(msg)
-                    self.get_logger().info("Status indicates to stop; no further path will be published.")
+                    with self._lock:
+                        self.current_instruction = ""
+                    self.get_logger().info(
+                        "Task finished. Publish a new instruction to start the next task."
+                    )
             else:
                 self.get_logger().warn(f"Server returned stop code: {response.status_code}")
 

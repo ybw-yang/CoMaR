@@ -159,6 +159,10 @@ class RLTrainer():
         rgb_image: str = Field(..., description="jpg base64")
         depth_image: str = Field(..., description="png base64 (likely uint16)")
         odometry: dict = Field(..., description="odom dict")
+        instruction: Optional[str] = Field(
+            default=None,
+            description="Natural-language navigation instruction from robot client",
+        )
 
     def _init_fastapi(self):
         """
@@ -208,6 +212,7 @@ class RLTrainer():
                     "rgb_np": rgb_np,
                     "depth_np": depth_np,
                     "location": location,
+                    "instruction": req.instruction,
                 }
                 self._obs_event.set()
 
@@ -304,7 +309,92 @@ class RLTrainer():
         location = obs["location"]
         timestamp = obs["timestamp"]
 
-        return img, depth, location, timestamp
+        instruction = obs.get("instruction")
+        return img, depth, location, timestamp, instruction
+
+    def _encode_instruction_embeds(self, instruction: str):
+        all_txt_ids = self.tokenizer(instruction)['input_ids']
+        all_txt_ids = torch.tensor([all_txt_ids])
+        instr_pad_id = 1 if self.config['MODEL']['task_type'] == 'rxr' else 0
+        all_txt_masks = (all_txt_ids != instr_pad_id)
+        all_txt_embeds = self.policy.net(
+            mode='language',
+            txt_ids=all_txt_ids,
+            txt_masks=all_txt_masks,
+        )
+        return all_txt_ids, all_txt_masks, all_txt_embeds
+
+    def _reuse_spatial_memory(self) -> bool:
+        return self.config.get("DEPLOYMENT", {}).get("reuse_spatial_memory", True)
+
+    def _skip_observe_when_reusing(self) -> bool:
+        return self.config.get("DEPLOYMENT", {}).get("skip_observe_when_reusing", True)
+
+    def _reset_task_graph(self, batch_size):
+        have_real_pos = False
+        ghost_aug = 0
+        self.gmaps = [
+            GraphMap(
+                have_real_pos,
+                self.config['IL']['loc_noise'],
+                self.config['MODEL']['merge_ghost'],
+                ghost_aug,
+            )
+            for _ in range(batch_size)
+        ]
+        self.prev_vp = [None] * batch_size
+        self.prev_ghost = [None] * batch_size
+        self.prev_ghost_emb = [None] * batch_size
+        self.subgoal = None
+        self.world_subgoal = None
+
+    def _reset_spatial_memory(self, policy_net, batch_size):
+        self.T_first = None
+        self._spatial_memory_initialized = False
+        policy_net.vln_bert.feature_fields.reset(batch_size)
+
+    def _reset_navigation_state(self, policy_net, batch_size):
+        self._reset_task_graph(batch_size)
+        self._reset_spatial_memory(policy_net, batch_size)
+
+    def _initial_observe_count(self) -> int:
+        if (
+            self._reuse_spatial_memory()
+            and self._skip_observe_when_reusing()
+            and getattr(self, "_spatial_memory_initialized", False)
+        ):
+            return 9
+        return 0
+
+    def _try_update_instruction(self, instruction: str, policy_net, batch_size) -> bool:
+        instruction = instruction.strip()
+        if not instruction:
+            return False
+        if instruction == getattr(self, "_current_instruction", ""):
+            return False
+
+        print(f"[Instruction] Updated: {instruction}")
+        self._current_instruction = instruction
+        self._all_txt_ids, self._all_txt_masks, self._all_txt_embeds = (
+            self._encode_instruction_embeds(instruction)
+        )
+        if self._reuse_spatial_memory():
+            self._reset_task_graph(batch_size)
+            print("[Spatial] Reusing SemanticGrid and feature fields for new instruction.")
+        else:
+            self._reset_navigation_state(policy_net, batch_size)
+        return True
+
+    def _finish_episode(self, policy_net, batch_size):
+        print("[Episode] Task finished. Waiting for next instruction...")
+        self._current_instruction = ""
+        self._all_txt_ids = None
+        self._all_txt_masks = None
+        self._all_txt_embeds = None
+        if not self._reuse_spatial_memory():
+            self._reset_spatial_memory(policy_net, batch_size)
+        else:
+            print("[Spatial] Keeping environment map for the next instruction.")
 
     def _publish_subgoal_response(self, subgoal: Any, status: str, timestamp: Optional[str] = None):
         """
@@ -719,45 +809,29 @@ class RLTrainer():
 
 
     def rollout(self, mode, instruction):
-        # encode instructions
-        all_txt_ids = self.tokenizer(instruction)['input_ids']
-        all_txt_ids = torch.tensor([all_txt_ids])
-        instr_pad_id = 1 if self.config['MODEL']['task_type'] == 'rxr' else 0
-        all_txt_masks = (all_txt_ids != instr_pad_id)
-        all_txt_embeds = self.policy.net(
-            mode='language',
-            txt_ids=all_txt_ids,
-            txt_masks=all_txt_masks,
-        )
+        self._current_instruction = (instruction or "").strip()
+        if self._current_instruction:
+            self._all_txt_ids, self._all_txt_masks, self._all_txt_embeds = (
+                self._encode_instruction_embeds(self._current_instruction)
+            )
+        else:
+            self._all_txt_ids = None
+            self._all_txt_masks = None
+            self._all_txt_embeds = None
 
         total_actions = 0.
         not_done_index = list(range(self.batch_size))
-        have_real_pos = False
-        ghost_aug = 0
-        self.gmaps = [GraphMap(have_real_pos, 
-                               self.config['IL']['loc_noise'], 
-                               self.config['MODEL']['merge_ghost'],
-                               ghost_aug) for _ in range(self.batch_size)]
-        prev_vp = [None] * self.batch_size
-        prev_ghost = [None] * self.batch_size
-        prev_ghost_emb = [None] * self.batch_size
-
 
         ##############
         loss = 0.
         total_actions = 0.
 
-        # 读取出来的参数
-        fx = 606.53
-        fy = 321.41
-        W = 640 # 假设是 raw image width
-        H = 480
-
-        # # 读取出来的参数
-        # fx = 909.80
-        # fy = 642.11
-        # W = 1280 # 假设是 raw image width
-        # H = 720
+        camera_cfg = self.config.get("CAMERA", {})
+        fx = float(camera_cfg.get("fx", 606.53))
+        fy = float(camera_cfg.get("fy", 321.41))
+        W = int(camera_cfg.get("width", 640))
+        H = int(camera_cfg.get("height", 480))
+        print(f"[Camera] fx={fx}, fy={fy}, size={W}x{H}")
 
         # 动态计算真实 FOV
         hfov = 2 * np.arctan(W / (2 * fx))
@@ -776,521 +850,558 @@ class RLTrainer():
             [0., 0., 0, 1]])
         inv_K = torch.tensor(np.linalg.inv(K), device=self.device)
 
-
-        # For each episode we need a new instance of a fresh global grid
-        sg_map_global = SemanticGrid(self.batch_size, map_config['global_dim'], map_config['heatmap_size'], map_config['cell_size'],
-                            spatial_labels=map_config['spatial_labels'], object_labels=map_config['object_labels'])
-
-        abs_poses = [[] for b in range(self.batch_size)]
-        positions = [None for b in range(self.batch_size)]
-        headings = [None for b in range(self.batch_size)]
-        observations = [{} for b in range(self.batch_size)]
         policy_net = self.policy.net
         if hasattr(self.policy.net, 'module'):
             policy_net = self.policy.net.module
 
         batch_size = self.batch_size
         wait_for_move = None
-        observe_environment = 0
         collision_distance = 5.
 
-        self.T_first = None
-        self.subgoal = None
-        self.world_subgoal = None
+        self._spatial_memory_initialized = False
+        sg_map_global = None
 
-        for stepk in range(self.max_len):
+        while True:
+            if not self._reuse_spatial_memory() or sg_map_global is None:
+                sg_map_global = SemanticGrid(
+                    self.batch_size,
+                    map_config['global_dim'],
+                    map_config['heatmap_size'],
+                    map_config['cell_size'],
+                    spatial_labels=map_config['spatial_labels'],
+                    object_labels=map_config['object_labels'],
+                )
+                if not self._reuse_spatial_memory():
+                    self._spatial_memory_initialized = False
+
+            self._reset_task_graph(batch_size)
+            prev_vp = self.prev_vp
+            prev_ghost = self.prev_ghost
+            prev_ghost_emb = self.prev_ghost_emb
+
+            abs_poses = [[] for b in range(self.batch_size)]
+            positions = [None for b in range(self.batch_size)]
+            headings = [None for b in range(self.batch_size)]
+            observations = [{} for b in range(self.batch_size)]
+            observe_environment = self._initial_observe_count()
+
+            if not self._reuse_spatial_memory():
+                self.T_first = None
+
+            for stepk in range(self.max_len):
             # agent's current position and heading
-            observe_environment += 1
-            cur_location_world = None
-            for ob_i in range(batch_size):
+                observe_environment += 1
+                cur_location_world = None
+                for ob_i in range(batch_size):
                 
-                # FastAPI for receiving rgb, depth, location
-                img, depth, location, ts = self._wait_for_observation_from_api()
+                    # FastAPI for receiving rgb, depth, location, instruction
+                    img, depth, location, ts, req_instruction = self._wait_for_observation_from_api()
 
-                print(f"Current world coordinate: {location['position']}")
-                cur_location_world=np.array([location['position']['x'], location['position']['y'], location['position']['z']])
+                    if req_instruction and req_instruction.strip():
+                        if self._try_update_instruction(req_instruction, policy_net, batch_size):
+                            observe_environment = self._initial_observe_count()
+                            prev_vp = self.prev_vp
+                            prev_ghost = self.prev_ghost
+                            prev_ghost_emb = self.prev_ghost_emb
 
-                depth = np.array(depth, dtype=np.float32) * 0.001 # raw depth image is in mm
-                depth[~np.isfinite(depth)] = 0
-                depth[depth > 10] = 0.0
-                depth = torch.tensor(depth)
+                    if not self._current_instruction:
+                        self._publish_subgoal_response(
+                            subgoal={"position": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]},
+                            status="waiting_instruction",
+                            timestamp=ts,
+                        )
+                        continue
+
+                    print(f"Current world coordinate: {location['position']}")
+                    cur_location_world=np.array([location['position']['x'], location['position']['y'], location['position']['z']])
+
+                    depth = np.array(depth, dtype=np.float32) * 0.001 # raw depth image is in mm
+                    depth[~np.isfinite(depth)] = 0
+                    depth[depth > 10] = 0.0
+                    depth = torch.tensor(depth)
 
                
-                pos, head_vec = self.transform_pose(location)
-                positions[ob_i] = np.array([pos['position']['x'], 0.33 ,pos['position']['z']]) # Robot height 0.88m
-                headings[ob_i] = (2*math.pi+head_vec)%(2*math.pi)
+                    pos, head_vec = self.transform_pose(location)
+                    positions[ob_i] = np.array([pos['position']['x'], 0.33 ,pos['position']['z']]) # Robot height 0.88m
+                    headings[ob_i] = (2*math.pi+head_vec)%(2*math.pi)
 
-                observations[ob_i]['rgb'] = F.interpolate(img.unsqueeze(0).permute(0,3,1,2), size=map_config['img_size'], mode='nearest').permute(0,2,3,1).squeeze(0)
-                observations[ob_i]['depth'] =  F.interpolate(depth.unsqueeze(0).unsqueeze(0), size=map_config['img_size'], mode='nearest').squeeze(0).squeeze(0)
-                collision_distance = depth[depth>0.01].min().item()
+                    observations[ob_i]['rgb'] = F.interpolate(img.unsqueeze(0).permute(0,3,1,2), size=map_config['img_size'], mode='nearest').permute(0,2,3,1).squeeze(0)
+                    observations[ob_i]['depth'] =  F.interpolate(depth.unsqueeze(0).unsqueeze(0), size=map_config['img_size'], mode='nearest').squeeze(0).squeeze(0)
+                    collision_distance = depth[depth>0.01].min().item()
 
-                if stepk == 0:
-                    policy_net.vln_bert.feature_fields.initialize_camera_setting(hfov=hfov, vfov=vfov)
-                    policy_net.vln_bert.feature_fields.initialize_novel_view_setting(hfov=hfov, vfov=vfov)
-                    policy_net.vln_bert.feature_fields.reset(batch_size)
+                    if stepk == 0:
+                        policy_net.vln_bert.feature_fields.initialize_camera_setting(hfov=hfov, vfov=vfov)
+                        if not self._spatial_memory_initialized:
+                            policy_net.vln_bert.feature_fields.initialize_novel_view_setting(
+                                hfov=hfov, vfov=vfov
+                            )
+                            policy_net.vln_bert.feature_fields.reset(batch_size)
+                            self._spatial_memory_initialized = True
+                            print("[Spatial] Initialized feature fields and semantic grid.")
 
-            policy_net.action_step = stepk + 1
-            policy_net.positions = positions
-            policy_net.headings = [(heading+2*math.pi)%(2*math.pi) for heading in headings]
+                policy_net.action_step = stepk + 1
+                policy_net.positions = positions
+                policy_net.headings = [(heading+2*math.pi)%(2*math.pi) for heading in headings]
 
-            with torch.no_grad():
+                with torch.no_grad():
 
-                batch_img = []
-                batch_depth = []
-                batch_local3D_step = []
-                batch_rel_abs_pose = []
+                    batch_img = []
+                    batch_depth = []
+                    batch_local3D_step = []
+                    batch_rel_abs_pose = []
 
-                for b in range(batch_size):
+                    for b in range(batch_size):
                 
-                        ##################################
-                    img = observations[b]['rgb'].to(self.device)
-                    depth = observations[b]['depth'].to(self.device).to(torch.float32)
-                    q1 = math.cos(headings[b]/2)
-                    q2 = math.sin(headings[b]/2)
-                    rotation = np.quaternion(q1,0,q2,0)
-                    agent_state = {
-                        'position': positions[b],
-                        'rotation': rotation
-                        }
+                            ##################################
+                        img = observations[b]['rgb'].to(self.device)
+                        depth = observations[b]['depth'].to(self.device).to(torch.float32)
+                        q1 = math.cos(headings[b]/2)
+                        q2 = math.sin(headings[b]/2)
+                        rotation = np.quaternion(q1,0,q2,0)
+                        agent_state = {
+                            'position': positions[b],
+                            'rotation': rotation
+                            }
 
 
-                    ################
-                    policy_net.positions[b] = positions[b] #!!!!!!!!!!!!!!!!!!!!
-                    policy_net.headings[b] = headings[b]   #!!!!!!!!!!!!!!!!!!!!
-                    ################
+                        ################
+                        policy_net.positions[b] = positions[b] #!!!!!!!!!!!!!!!!!!!!
+                        policy_net.headings[b] = headings[b]   #!!!!!!!!!!!!!!!!!!!!
+                        ################
 
-                    viz_img = img.cpu().numpy()
-                    viz_depth = depth.cpu().numpy()
-                    depth_abs = depth.unsqueeze(-1)
+                        viz_img = img.cpu().numpy()
+                        viz_depth = depth.cpu().numpy()
+                        depth_abs = depth.unsqueeze(-1)
 
-                    batch_img.append(img.unsqueeze(0))
-                    batch_depth.append(depth_abs.unsqueeze(0))
+                        batch_img.append(img.unsqueeze(0))
+                        batch_depth.append(depth_abs.unsqueeze(0))
 
-                    local3D_step = utils.depth_to_3D(depth_abs, map_config['img_size'], xs, ys, inv_K)
-                    batch_local3D_step.append(local3D_step)
+                        local3D_step = utils.depth_to_3D(depth_abs, map_config['img_size'], xs, ys, inv_K)
+                        batch_local3D_step.append(local3D_step)
 
-                    agent_pose, y_height = utils.get_sim_location(agent_state=agent_state)
+                        agent_pose, y_height = utils.get_sim_location(agent_state=agent_state)
 
-                    if len(abs_poses[b]) < stepk+1:
-                        abs_poses[b].append(agent_pose)
-                    else:
-                        abs_poses[b][stepk] = agent_pose
+                        if len(abs_poses[b]) < stepk+1:
+                            abs_poses[b].append(agent_pose)
+                        else:
+                            abs_poses[b][stepk] = agent_pose
 
-                    # Keep track of the agent's relative pose from the initial position
-                    rel_abs_pose = utils.get_rel_pose(pos2=abs_poses[b][stepk], pos1=abs_poses[b][0])
-                    _rel_abs_pose = torch.Tensor(rel_abs_pose).unsqueeze(0).to(torch.float16)
-                    _rel_abs_pose = _rel_abs_pose.to(self.device)
-                    batch_rel_abs_pose.append(_rel_abs_pose)
+                        # Keep track of the agent's relative pose from the initial position
+                        rel_abs_pose = utils.get_rel_pose(pos2=abs_poses[b][stepk], pos1=abs_poses[b][0])
+                        _rel_abs_pose = torch.Tensor(rel_abs_pose).unsqueeze(0).to(torch.float16)
+                        _rel_abs_pose = _rel_abs_pose.to(self.device)
+                        batch_rel_abs_pose.append(_rel_abs_pose)
 
-                if batch_rel_abs_pose != []:
-                    ### Run the img segmentation model to get the ground-projected semantic segmentation
-                    batch_abs_poses = torch.tensor(abs_poses).to(self.device)
-                    batch_rel_abs_pose = torch.cat(batch_rel_abs_pose,dim=0)
+                    if batch_rel_abs_pose != []:
+                        ### Run the img segmentation model to get the ground-projected semantic segmentation
+                        batch_abs_poses = torch.tensor(abs_poses).to(self.device)
+                        batch_rel_abs_pose = torch.cat(batch_rel_abs_pose,dim=0)
 
-                    batch_img = torch.cat(batch_img,dim=0)
+                        batch_img = torch.cat(batch_img,dim=0)
                     
-                    batch_depth = torch.cat(batch_depth,dim=0)
-                    depth_img = batch_depth.clone().permute(0,3,1,2)
+                        batch_depth = torch.cat(batch_depth,dim=0)
+                        depth_img = batch_depth.clone().permute(0,3,1,2)
 
-                    depth_img = F.interpolate(depth_img, size=map_config['img_segm_size'], mode='nearest')
-                    imgData = utils.preprocess_img(batch_img, cropSize=map_config['img_segm_size'], pixFormat='NCHW', normalize=True)
+                        depth_img = F.interpolate(depth_img, size=map_config['img_segm_size'], mode='nearest')
+                        imgData = utils.preprocess_img(batch_img, cropSize=map_config['img_segm_size'], pixFormat='NCHW', normalize=True)
 
-                    segm_batch = {'images':imgData.to(self.device).unsqueeze(1),
-                                'depth_imgs':depth_img.to(self.device).unsqueeze(1)}
+                        segm_batch = {'images':imgData.to(self.device).unsqueeze(1),
+                                    'depth_imgs':depth_img.to(self.device).unsqueeze(1)}
                     
-                    pred_ego_sseg, img_segm = utils.run_img_segm(model=self.img_segmentor, 
-                                                            input_batch=segm_batch, 
-                                                            object_labels=map_config['object_labels'], 
-                                                            crop_size=map_config['global_dim'], 
-                                                            cell_size=map_config['cell_size'],
-                                                            xs=self._xs,
-                                                            ys=self._ys,
-                                                            inv_K=inv_K,
-                                                            points2D_step=self._points2D_step)   
+                        pred_ego_sseg, img_segm = utils.run_img_segm(model=self.img_segmentor, 
+                                                                input_batch=segm_batch, 
+                                                                object_labels=map_config['object_labels'], 
+                                                                crop_size=map_config['global_dim'], 
+                                                                cell_size=map_config['cell_size'],
+                                                                xs=self._xs,
+                                                                ys=self._ys,
+                                                                inv_K=inv_K,
+                                                                points2D_step=self._points2D_step)   
 
                     
-                    # do ground-projection, update the projected map
-                    ego_grid_sseg_3 = utils.est_occ_from_depth(batch_local3D_step, grid_dim=map_config['global_dim'], cell_size=map_config['cell_size'], 
-                                                                                    device=self.device, occupancy_height_thresh=map_config['occupancy_height_thresh'])
+                        # do ground-projection, update the projected map
+                        ego_grid_sseg_3 = utils.est_occ_from_depth(batch_local3D_step, grid_dim=map_config['global_dim'], cell_size=map_config['cell_size'], 
+                                                                                        device=self.device, occupancy_height_thresh=map_config['occupancy_height_thresh'])
 
-                    # Transform the ground projected egocentric grids to geocentric using relative pose
-                    occup_grid_sseg = sg_map_global.spatialTransformer(grid=ego_grid_sseg_3, pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
-                    semantic_grid_sseg = sg_map_global.spatialTransformer(grid=pred_ego_sseg[:,0], pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
+                        # Transform the ground projected egocentric grids to geocentric using relative pose
+                        occup_grid_sseg = sg_map_global.spatialTransformer(grid=ego_grid_sseg_3, pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
+                        semantic_grid_sseg = sg_map_global.spatialTransformer(grid=pred_ego_sseg[:,0], pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
 
-                    # step_geo_grid contains the map snapshot every time a new observation is added
-                    global_step_occup_grid_sseg, global_step_segm_grid_sseg = sg_map_global.update_proj_grid_bayes(occup_grid_sseg.unsqueeze(1),semantic_grid_sseg.unsqueeze(1))
+                        # step_geo_grid contains the map snapshot every time a new observation is added
+                        global_step_occup_grid_sseg, global_step_segm_grid_sseg = sg_map_global.update_proj_grid_bayes(occup_grid_sseg.unsqueeze(1),semantic_grid_sseg.unsqueeze(1))
 
-                self.policy.net(
-                    mode = "feature_field",
-                    observations = observations,
-                    in_train = False,
-                )
+                    self.policy.net(
+                        mode = "feature_field",
+                        observations = observations,
+                        in_train = False,
+                    )
 
         
 
-                # transform the projected grid back to egocentric (step_ego_grid_sseg contains all preceding views at every timestep)
-                step_occup_grid_sseg = sg_map_global.rotate_map(grid=global_step_occup_grid_sseg.squeeze(1), rel_pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
-                step_segm_grid_sseg = sg_map_global.rotate_map(grid=global_step_segm_grid_sseg.squeeze(1), rel_pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
+                    # transform the projected grid back to egocentric (step_ego_grid_sseg contains all preceding views at every timestep)
+                    step_occup_grid_sseg = sg_map_global.rotate_map(grid=global_step_occup_grid_sseg.squeeze(1), rel_pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
+                    step_segm_grid_sseg = sg_map_global.rotate_map(grid=global_step_segm_grid_sseg.squeeze(1), rel_pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
 
-                # Crop the grid around the agent at each timestep
-                step_occup_grid_maps = utils.crop_grid(grid=step_occup_grid_sseg, crop_size=map_config['grid_dim'])
-                step_segm_grid_maps = utils.crop_grid(grid=step_segm_grid_sseg, crop_size=map_config['grid_dim'])               
+                    # Crop the grid around the agent at each timestep
+                    step_occup_grid_maps = utils.crop_grid(grid=step_occup_grid_sseg, crop_size=map_config['grid_dim'])
+                    step_segm_grid_maps = utils.crop_grid(grid=step_segm_grid_sseg, crop_size=map_config['grid_dim'])               
 
-                predicted_occup_grid_maps =  self.policy.net.module.occupancy_map_predictor(step_occup_grid_maps.unsqueeze(1))
-                step_segm_occup_grid_maps = torch.cat((step_segm_grid_maps,predicted_occup_grid_maps),dim=-3)
-                predicted_segm_grid_maps = self.policy.net.module.semantic_map_predictor(step_segm_occup_grid_maps.unsqueeze(1))
-                step_segm_occup_grid_maps = torch.cat((predicted_segm_grid_maps.unsqueeze(1),predicted_occup_grid_maps.unsqueeze(1)),dim=-3)
-                waypoint_grid_maps = self.policy.net.module.waypoint_predictor(step_segm_occup_grid_maps).view(batch_size,1,map_config['grid_dim'][0],map_config['grid_dim'][1]).squeeze(1)
+                    predicted_occup_grid_maps =  self.policy.net.module.occupancy_map_predictor(step_occup_grid_maps.unsqueeze(1))
+                    step_segm_occup_grid_maps = torch.cat((step_segm_grid_maps,predicted_occup_grid_maps),dim=-3)
+                    predicted_segm_grid_maps = self.policy.net.module.semantic_map_predictor(step_segm_occup_grid_maps.unsqueeze(1))
+                    step_segm_occup_grid_maps = torch.cat((predicted_segm_grid_maps.unsqueeze(1),predicted_occup_grid_maps.unsqueeze(1)),dim=-3)
+                    waypoint_grid_maps = self.policy.net.module.waypoint_predictor(step_segm_occup_grid_maps).view(batch_size,1,map_config['grid_dim'][0],map_config['grid_dim'][1]).squeeze(1)
 
-                # 1. 定义保存路径 (建议放在循环外部，或者作为类的属性)
-                save_dir = self.config['PATHS']['output_dir']
-                if not os.path.exists(save_dir):
-                    os.makedirs(save_dir)
-                for b in range(self.batch_size):     
-                    # 如果不需要实时弹窗显示，建议注释掉 plt.ion() 和 plt.pause()，并使用 plt.ioff()
-                    plt.ion() 
-                    plt.clf()
+                    # 1. 定义保存路径 (建议放在循环外部，或者作为类的属性)
+                    save_dir = self.config['PATHS']['output_dir']
+                    if not os.path.exists(save_dir):
+                        os.makedirs(save_dir)
+                    for b in range(self.batch_size):     
+                        # 如果不需要实时弹窗显示，建议注释掉 plt.ion() 和 plt.pause()，并使用 plt.ioff()
+                        plt.ion() 
+                        plt.clf()
                     
-                    # 设置画布大小，防止保存时图片太小挤在一起
-                    fig = plt.gcf()
-                    fig.set_size_inches(12, 10) # 设置宽12英寸，高10英寸
+                        # 设置画布大小，防止保存时图片太小挤在一起
+                        fig = plt.gcf()
+                        fig.set_size_inches(12, 10) # 设置宽12英寸，高10英寸
 
-                    plt.subplots_adjust(left=None, bottom=None, right=None, top=None, wspace=0.3, hspace=0.3)
+                        plt.subplots_adjust(left=None, bottom=None, right=None, top=None, wspace=0.3, hspace=0.3)
                     
-                    # --- 1. RGB ---
-                    plt.subplot(2, 2, 1)
-                    plt.imshow(viz_img)
-                    plt.title('RGB Observation')
-                    plt.axis('off') # 可选：关闭坐标轴刻度，图片更干净
+                        # --- 1. RGB ---
+                        plt.subplot(2, 2, 1)
+                        plt.imshow(viz_img)
+                        plt.title('RGB Observation')
+                        plt.axis('off') # 可选：关闭坐标轴刻度，图片更干净
 
-                    # --- 2. Depth ---
-                    plt.subplot(2, 2, 2)
-                    # 确保 viz_depth 数据范围正确
-                    if viz_depth.max() <= 1.0: 
-                         viz_depth_vis = (viz_depth * 255).astype(np.uint8)
-                    else:
-                         viz_depth_vis = viz_depth.astype(np.uint8)
-                    viz_depth_color = cv2.applyColorMap(viz_depth_vis, cv2.COLORMAP_JET)
-                    # OpenCV是BGR，Matplotlib是RGB，需要转换颜色通道，否则颜色会怪怪的
-                    viz_depth_color = cv2.cvtColor(viz_depth_color, cv2.COLOR_BGR2RGB)
-                    plt.imshow(viz_depth_color)
-                    plt.title('Depth Observation')
-                    plt.axis('off')
+                        # --- 2. Depth ---
+                        plt.subplot(2, 2, 2)
+                        # 确保 viz_depth 数据范围正确
+                        if viz_depth.max() <= 1.0: 
+                             viz_depth_vis = (viz_depth * 255).astype(np.uint8)
+                        else:
+                             viz_depth_vis = viz_depth.astype(np.uint8)
+                        viz_depth_color = cv2.applyColorMap(viz_depth_vis, cv2.COLORMAP_JET)
+                        # OpenCV是BGR，Matplotlib是RGB，需要转换颜色通道，否则颜色会怪怪的
+                        viz_depth_color = cv2.cvtColor(viz_depth_color, cv2.COLOR_BGR2RGB)
+                        plt.imshow(viz_depth_color)
+                        plt.title('Depth Observation')
+                        plt.axis('off')
 
-                    # --- 3. Occupancy ---
-                    occup_image = viz_utils.get_tensor_imgSegm(predicted_occup_grid_maps, labels=3)
-                    plt.subplot(2, 2, 3)
-                    plt.imshow(occup_image)
-                    plt.title('Occupancy map')
-                    plt.axis('off')
+                        # --- 3. Occupancy ---
+                        occup_image = viz_utils.get_tensor_imgSegm(predicted_occup_grid_maps, labels=3)
+                        plt.subplot(2, 2, 3)
+                        plt.imshow(occup_image)
+                        plt.title('Occupancy map')
+                        plt.axis('off')
 
-                    # --- 4. Semantic ---
-                    semantic_image = viz_utils.get_tensor_imgSegm(predicted_segm_grid_maps, labels=27)
-                    plt.subplot(2, 2, 4)
-                    plt.imshow(semantic_image)
-                    plt.title('Semantic map')
-                    plt.axis('off')
+                        # --- 4. Semantic ---
+                        semantic_image = viz_utils.get_tensor_imgSegm(predicted_segm_grid_maps, labels=27)
+                        plt.subplot(2, 2, 4)
+                        plt.imshow(semantic_image)
+                        plt.title('Semantic map')
+                        plt.axis('off')
 
-                    # --- 核心修改：保存图片 ---
-                    # 构造文件名：step_{时间步}_batch_{批次号}.png
-                    # 假设外层循环变量是 stepk
-                    file_name = f"step_{stepk:04d}_batch_{b:02d}.png"
-                    save_path = os.path.join(save_dir, file_name)
+                        # --- 核心修改：保存图片 ---
+                        # 构造文件名：step_{时间步}_batch_{批次号}.png
+                        # 假设外层循环变量是 stepk
+                        file_name = f"step_{stepk:04d}_batch_{b:02d}.png"
+                        save_path = os.path.join(save_dir, file_name)
                     
-                    # 保存图片
-                    plt.savefig(save_path, bbox_inches='tight', dpi=100)
-                    # print(f"Saved visualization to {save_path}")
-                    # print(f"batch_{stepk}_rel_abs_pose: {batch_rel_abs_pose[b].cpu().numpy().tolist()}")
+                        # 保存图片
+                        plt.savefig(save_path, bbox_inches='tight', dpi=100)
+                        # print(f"Saved visualization to {save_path}")
+                        # print(f"batch_{stepk}_rel_abs_pose: {batch_rel_abs_pose[b].cpu().numpy().tolist()}")
 
-                for b in range(batch_size):
-                    waypoint_grid_maps[b] = waypoint_grid_maps[b] - waypoint_grid_maps[b].min()
+                    for b in range(batch_size):
+                        waypoint_grid_maps[b] = waypoint_grid_maps[b] - waypoint_grid_maps[b].min()
 
                 
-                if observe_environment < 9:
-                    self._send_rotate_observation_subgoal(
-                        agent_state['position'],
-                        observe_environment=observe_environment,
-                        timestamp=ts  # 若你已有 ts，可直接传 ts
-                    )
-                    continue
-
-                
-                if self.world_subgoal is not None:
-                    distance_to_subgoal = self.calculate_distance_xy(cur_location_world, self.world_subgoal)
-                    if distance_to_subgoal > 0.6:
-                        print(f"Step{stepk}, distance to subgoal: {distance_to_subgoal:.2f}m, skip planning.")
-                        print(f"Step{stepk}, current Position:", agent_state['position'])
-                        self._publish_subgoal_response(
-                            subgoal=self.subgoal,
-                            status="keep_subgoal",
-                            timestamp=ts
+                    if observe_environment < 9:
+                        self._send_rotate_observation_subgoal(
+                            agent_state['position'],
+                            observe_environment=observe_environment,
+                            timestamp=ts  # 若你已有 ts，可直接传 ts
                         )
                         continue
-                    else:
-                        print(f"Step{stepk}, distance to subgoal: {distance_to_subgoal:.2f}m, continue planning.")
+
+                
+                    if self.world_subgoal is not None:
+                        distance_to_subgoal = self.calculate_distance_xy(cur_location_world, self.world_subgoal)
+                        if distance_to_subgoal > 0.6:
+                            print(f"Step{stepk}, distance to subgoal: {distance_to_subgoal:.2f}m, skip planning.")
+                            print(f"Step{stepk}, current Position:", agent_state['position'])
+                            self._publish_subgoal_response(
+                                subgoal=self.subgoal,
+                                status="keep_subgoal",
+                                timestamp=ts
+                            )
+                            continue
+                        else:
+                            print(f"Step{stepk}, distance to subgoal: {distance_to_subgoal:.2f}m, continue planning.")
 
 
-                # waypoint_grid_maps = self.noise_filter(waypoint_grid_maps).squeeze(1)
+                    # waypoint_grid_maps = self.noise_filter(waypoint_grid_maps).squeeze(1)
 
-                x = torch.arange(0, map_config['grid_dim'][0], dtype=torch.float16).to(self.device)
-                y = torch.arange(0, map_config['grid_dim'][1], dtype=torch.float16).to(self.device)
-                yg, xg = torch.meshgrid(y,x)
-                yg = -(yg.to(self.device) -  map_config['grid_dim'][1] / 2. + 0.5)
-                xg = xg.to(self.device) -  map_config['grid_dim'][0] / 2. + 0.5
+                    x = torch.arange(0, map_config['grid_dim'][0], dtype=torch.float16).to(self.device)
+                    y = torch.arange(0, map_config['grid_dim'][1], dtype=torch.float16).to(self.device)
+                    yg, xg = torch.meshgrid(y,x)
+                    yg = -(yg.to(self.device) -  map_config['grid_dim'][1] / 2. + 0.5)
+                    xg = xg.to(self.device) -  map_config['grid_dim'][0] / 2. + 0.5
 
-                grid_rel_angle = torch.atan2(xg, yg)
-                grid_rel_angle = (grid_rel_angle + 2*math.pi) % (2.*math.pi)
+                    grid_rel_angle = torch.atan2(xg, yg)
+                    grid_rel_angle = (grid_rel_angle + 2*math.pi) % (2.*math.pi)
 
-                predicted_waypoints = [[] for direction_idx in range(12)]
+                    predicted_waypoints = [[] for direction_idx in range(12)]
 
-                for direction_idx in range(12):
-                    back_angle = math.radians(direction_idx * 30.- 15.) 
-                    front_angle = math.radians(direction_idx * 30.+ 15.)
-                    if direction_idx == 0:
-                        back_angle += 2.*math.pi
-                        selected_part = (back_angle <= grid_rel_angle) | (grid_rel_angle <= front_angle)
-                    else:
-                        selected_part = (back_angle <= grid_rel_angle) & (grid_rel_angle <= front_angle)
+                    for direction_idx in range(12):
+                        back_angle = math.radians(direction_idx * 30.- 15.) 
+                        front_angle = math.radians(direction_idx * 30.+ 15.)
+                        if direction_idx == 0:
+                            back_angle += 2.*math.pi
+                            selected_part = (back_angle <= grid_rel_angle) | (grid_rel_angle <= front_angle)
+                        else:
+                            selected_part = (back_angle <= grid_rel_angle) & (grid_rel_angle <= front_angle)
 
-                    tmp_waypoint_grid_maps = waypoint_grid_maps.clone()
-                    tmp_waypoint_grid_maps[:,selected_part==False] = 0.
-                    max_value, max_index = tmp_waypoint_grid_maps.view(batch_size,-1).max(dim=-1)
-                    max_y = torch.div(max_index, map_config['grid_dim'][0], rounding_mode='floor')
-                    max_x = max_index % map_config['grid_dim'][0]
+                        tmp_waypoint_grid_maps = waypoint_grid_maps.clone()
+                        tmp_waypoint_grid_maps[:,selected_part==False] = 0.
+                        max_value, max_index = tmp_waypoint_grid_maps.view(batch_size,-1).max(dim=-1)
+                        max_y = torch.div(max_index, map_config['grid_dim'][0], rounding_mode='floor')
+                        max_x = max_index % map_config['grid_dim'][0]
 
-                    predicted_waypoints[direction_idx] = torch.cat([max_value.view(batch_size,1),max_x.view(batch_size,1),max_y.view(batch_size,1)],dim=-1).unsqueeze(1)
+                        predicted_waypoints[direction_idx] = torch.cat([max_value.view(batch_size,1),max_x.view(batch_size,1),max_y.view(batch_size,1)],dim=-1).unsqueeze(1)
 
-                predicted_waypoints = torch.cat(predicted_waypoints,dim=1)
+                    predicted_waypoints = torch.cat(predicted_waypoints,dim=1)
 
-                # merge near waypoints
-                merge_scale = 8
-                for x_merge in range(2):
-                    for y_merge in range(2):
-                        tmp_predicted_waypoints = predicted_waypoints[:,:,1:].to(torch.int64)  
-                        if x_merge == 1:
-                            tmp_predicted_waypoints[:,:,0] = tmp_predicted_waypoints[:,:,0] + merge_scale
-                        if y_merge == 1:
-                            tmp_predicted_waypoints[:,:,1] = tmp_predicted_waypoints[:,:,1] + merge_scale
+                    # merge near waypoints
+                    merge_scale = 8
+                    for x_merge in range(2):
+                        for y_merge in range(2):
+                            tmp_predicted_waypoints = predicted_waypoints[:,:,1:].to(torch.int64)  
+                            if x_merge == 1:
+                                tmp_predicted_waypoints[:,:,0] = tmp_predicted_waypoints[:,:,0] + merge_scale
+                            if y_merge == 1:
+                                tmp_predicted_waypoints[:,:,1] = tmp_predicted_waypoints[:,:,1] + merge_scale
 
-                        tmp_predicted_waypoints = torch.div(tmp_predicted_waypoints, merge_scale*2, rounding_mode='floor').to(torch.int32)
-                        for b in range(batch_size):
-                            tmp_dict = {}
-                            for i in range(12):
-                                # delete occupied waypoints
-                                if predicted_occup_grid_maps[b,:,predicted_waypoints[b,i,1].to(torch.int64),predicted_waypoints[b,i,2].to(torch.int64)].argmax().cpu().item() == 1: # occupied
-                                    predicted_waypoints[b,i,0] = 0.
-
-                                key = str([tmp_predicted_waypoints[b][i][0].cpu().item(), tmp_predicted_waypoints[b][i][1].cpu().item()])
-                                if key in tmp_dict:
-                                    if predicted_waypoints[b,tmp_dict[key],0] > predicted_waypoints[b,i,0]:
+                            tmp_predicted_waypoints = torch.div(tmp_predicted_waypoints, merge_scale*2, rounding_mode='floor').to(torch.int32)
+                            for b in range(batch_size):
+                                tmp_dict = {}
+                                for i in range(12):
+                                    # delete occupied waypoints
+                                    if predicted_occup_grid_maps[b,:,predicted_waypoints[b,i,1].to(torch.int64),predicted_waypoints[b,i,2].to(torch.int64)].argmax().cpu().item() == 1: # occupied
                                         predicted_waypoints[b,i,0] = 0.
+
+                                    key = str([tmp_predicted_waypoints[b][i][0].cpu().item(), tmp_predicted_waypoints[b][i][1].cpu().item()])
+                                    if key in tmp_dict:
+                                        if predicted_waypoints[b,tmp_dict[key],0] > predicted_waypoints[b,i,0]:
+                                            predicted_waypoints[b,i,0] = 0.
+                                        else:
+                                            predicted_waypoints[b,tmp_dict[key],0] = 0.
                                     else:
-                                        predicted_waypoints[b,tmp_dict[key],0] = 0.
-                                else:
-                                    tmp_dict[key] = i
+                                        tmp_dict[key] = i
 
 
-                # select k waypoints
-                selected_waypoint_index = torch.topk(predicted_waypoints[:,:,0], k=3, dim=-1, largest=True)[1]
-                selected_waypoints = [0 for b in range(batch_size)]
-                batch_angle_idxes = []
-                batch_distance_idxes = []
-                for b in range(batch_size):
-                    selected_waypoints[b] = predicted_waypoints[b,selected_waypoint_index[b]]
-                    selected_waypoints[b] = selected_waypoints[b][selected_waypoints[b][:,0]!=0]
-                    selected_waypoints[b] = selected_waypoints[b][:,1:]
-                    rel_y = -(selected_waypoints[b][:,1] - map_config['grid_dim'][1]//2 + 0.5) * 0.05
-                    rel_x = (selected_waypoints[b][:,0] - map_config['grid_dim'][0]//2 + 0.5) * 0.05
-                    rel_angle = torch.atan2(rel_x, rel_y)
+                    # select k waypoints
+                    selected_waypoint_index = torch.topk(predicted_waypoints[:,:,0], k=3, dim=-1, largest=True)[1]
+                    selected_waypoints = [0 for b in range(batch_size)]
+                    batch_angle_idxes = []
+                    batch_distance_idxes = []
+                    for b in range(batch_size):
+                        selected_waypoints[b] = predicted_waypoints[b,selected_waypoint_index[b]]
+                        selected_waypoints[b] = selected_waypoints[b][selected_waypoints[b][:,0]!=0]
+                        selected_waypoints[b] = selected_waypoints[b][:,1:]
+                        rel_y = -(selected_waypoints[b][:,1] - map_config['grid_dim'][1]//2 + 0.5) * 0.05
+                        rel_x = (selected_waypoints[b][:,0] - map_config['grid_dim'][0]//2 + 0.5) * 0.05
+                        rel_angle = torch.atan2(rel_x, rel_y)
 
-                    rel_dist = torch.sqrt(torch.square(rel_x) + torch.square(rel_y))
-                    mask = (0.1 < rel_dist) & (rel_dist < 5.)
-                    rel_dist = rel_dist[mask]
-                    rel_angle = (rel_angle + 2*math.pi) % (2.*math.pi)
-                    rel_angle = rel_angle[mask]
-                    selected_waypoints[b] = selected_waypoints[b][mask]
+                        rel_dist = torch.sqrt(torch.square(rel_x) + torch.square(rel_y))
+                        mask = (0.1 < rel_dist) & (rel_dist < 5.)
+                        rel_dist = rel_dist[mask]
+                        rel_angle = (rel_angle + 2*math.pi) % (2.*math.pi)
+                        rel_angle = rel_angle[mask]
+                        selected_waypoints[b] = selected_waypoints[b][mask]
 
-                    # Discretization
-                    angle_idx = torch.div((rel_angle+(math.pi/120)), (math.pi/60), rounding_mode='floor').to(torch.int32)
-                    distance_idx = torch.div(rel_dist+0.25/2., 0.25, rounding_mode='floor').to(torch.int32) 
+                        # Discretization
+                        angle_idx = torch.div((rel_angle+(math.pi/120)), (math.pi/60), rounding_mode='floor').to(torch.int32)
+                        distance_idx = torch.div(rel_dist+0.25/2., 0.25, rounding_mode='floor').to(torch.int32) 
 
-                    batch_angle_idxes.append(angle_idx)
-                    batch_distance_idxes.append(distance_idx)
+                        batch_angle_idxes.append(angle_idx)
+                        batch_distance_idxes.append(distance_idx)
 
 
                 
-                for b in range(batch_size):            
+                    for b in range(batch_size):            
 
-                    plt.cla()
-                    plt.imshow(waypoint_grid_maps[b].cpu().numpy())
+                        plt.cla()
+                        plt.imshow(waypoint_grid_maps[b].cpu().numpy())
 
-                    fig = plt.gcf()
-                    plt.margins(0,0)
-                    fig.savefig("example/"+'heatmap_'+str(stepk)+'.png', dpi=500, bbox_inches='tight')
-                    plt.show()
+                        fig = plt.gcf()
+                        plt.margins(0,0)
+                        fig.savefig("example/"+'heatmap_'+str(stepk)+'.png', dpi=500, bbox_inches='tight')
+                        plt.show()
 
-                    ################################## 
-                    save_img_dir = "example/" + 'predicted_occup_' + str(stepk) +'_'
-                    viz_utils.write_tensor_imgSegm(predicted_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3)
+                        ################################## 
+                        save_img_dir = "example/" + 'predicted_occup_' + str(stepk) +'_'
+                        viz_utils.write_tensor_imgSegm(predicted_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3)
 
-                    save_img_dir = "example/" + 'predicted_semantic_' + str(stepk) +'_'
-                    viz_utils.write_tensor_imgSegm(predicted_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27)
+                        save_img_dir = "example/" + 'predicted_semantic_' + str(stepk) +'_'
+                        viz_utils.write_tensor_imgSegm(predicted_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27)
 
-                    save_img_dir = "example/" + 'occup_' + str(stepk) +'_'
-                    viz_utils.write_tensor_imgSegm(step_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3)
-
-
-                    save_img_dir = "example/" + 'semantic_' + str(stepk) +'_'
-                    viz_utils.write_tensor_imgSegm(step_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27)
+                        save_img_dir = "example/" + 'occup_' + str(stepk) +'_'
+                        viz_utils.write_tensor_imgSegm(step_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3)
 
 
-                    save_img_dir = "example/" + 'segm' + str(stepk) +'_'
-                    viz_utils.write_tensor_imgSegm(img_segm, save_img_dir, name="img_segm", t=stepk, labels=27)
+                        save_img_dir = "example/" + 'semantic_' + str(stepk) +'_'
+                        viz_utils.write_tensor_imgSegm(step_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27)
 
 
-                    save_img_dir = "example/" + 'img_'
-                    im_path = save_img_dir + str(stepk) + ".png"
-                    Image.fromarray(viz_img).save(im_path)
+                        save_img_dir = "example/" + 'segm' + str(stepk) +'_'
+                        viz_utils.write_tensor_imgSegm(img_segm, save_img_dir, name="img_segm", t=stepk, labels=27)
 
 
-                    save_img_dir = "example/" + 'depth_'
-                    im_path = save_img_dir + str(stepk) + ".png"
-                    Image.fromarray((viz_depth * 255).astype(np.uint8)).save(im_path)
+                        save_img_dir = "example/" + 'img_'
+                        im_path = save_img_dir + str(stepk) + ".png"
+                        Image.fromarray(viz_img).save(im_path)
+
+
+                        save_img_dir = "example/" + 'depth_'
+                        im_path = save_img_dir + str(stepk) + ".png"
+                        Image.fromarray((viz_depth * 255).astype(np.uint8)).save(im_path)
                                        
 
-                    save_img_dir = "example/" + 'predicted_cwp_' + str(stepk) +'_'
-                    viz_utils.write_tensor_imgSegm(predicted_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27, waypoints=selected_waypoints[b].cpu().to(torch.int64).numpy().tolist())
+                        save_img_dir = "example/" + 'predicted_cwp_' + str(stepk) +'_'
+                        viz_utils.write_tensor_imgSegm(predicted_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27, waypoints=selected_waypoints[b].cpu().to(torch.int64).numpy().tolist())
 
                 
-                # cand waypoint representation, need to be freezed
-                wp_outputs = self.policy.net(
-                    mode = "semantic_map_for_waypoint",
-                    batch_angle_idxes = batch_angle_idxes,
-                    batch_distance_idxes = batch_distance_idxes,
-                    observations = observations,
-                    in_train = False,
-                )
+                    # cand waypoint representation, need to be freezed
+                    wp_outputs = self.policy.net(
+                        mode = "semantic_map_for_waypoint",
+                        batch_angle_idxes = batch_angle_idxes,
+                        batch_distance_idxes = batch_distance_idxes,
+                        observations = observations,
+                        in_train = False,
+                    )
                     
-            ###############################
+                ###############################
                 
-            # pano encoder
-            vp_inputs = self._vp_feature_variable(wp_outputs)
-            vp_inputs.update({
-                'mode': 'panorama',
-            })
-            pano_embeds, pano_masks = self.policy.net(**vp_inputs)
-            avg_pano_embeds = torch.sum(pano_embeds * pano_masks.unsqueeze(2), 1) / \
-                                torch.sum(pano_masks, 1, keepdim=True)
-
-            # get vp_id, vp_pos of cur_node and cand_node
-            cur_pos, cur_ori = positions, headings
-            cur_vp, cand_vp, cand_pos = [], [], []
-            for i in range(self.batch_size):
-                cur_vp_i, cand_vp_i, cand_pos_i = self.gmaps[i].identify_node(
-                    cur_pos[i], cur_ori[i], wp_outputs['cand_angles'][i], wp_outputs['cand_distances'][i]
-                )
-                cur_vp.append(cur_vp_i)
-                cand_vp.append(cand_vp_i)
-                cand_pos.append(cand_pos_i)
-
-
-            cur_path_ghost = []
-            for i in range(self.batch_size):
-                cur_embeds = avg_pano_embeds[i]
-                cand_embeds = pano_embeds[i][vp_inputs['nav_types'][i]==1]
-                ghost_set = self.gmaps[i].update_graph(prev_vp[i], prev_ghost[i], prev_ghost_emb[i], stepk+1,
-                                            cur_vp[i], cur_pos[i], cur_embeds,
-                                            cand_vp[i], cand_pos[i], cand_embeds,)
-                cur_path_ghost.append(ghost_set)
-
-            total_actions += self.batch_size
-            txt_masks = all_txt_masks[not_done_index]
-            txt_embeds = all_txt_embeds[not_done_index]
-                
-            MAM_inputs = self.get_MAM_variable(cur_vp, cur_path_ghost, txt_embeds, txt_masks)
-            MAM_inputs.update({
-                'mode': 'MAM'
-            })
-            path_tokens = self.policy.net(**MAM_inputs)
-            for ei in range(self.batch_size):
-                self.gmaps[ei].update_path_embeds(path_tokens[ei], cur_vp[ei], cur_path_ghost[ei])
-                
-            nav_inputs = self._nav_gmap_variable(cur_vp, cur_pos, cur_ori)
-            nav_inputs.update({
-                'mode': 'navigation',
-                'txt_embeds': txt_embeds,
-                'txt_masks': txt_masks,
-            
-            })
-            no_vp_left = nav_inputs.pop('no_vp_left')
-            # ###################################
-            # nav_inputs['predicted_bev_fts'] = wp_outputs['predicted_bev_fts']
-            # ###################################
-            nav_outs = self.policy.net(**nav_inputs)
-            global_logits = nav_outs['global_logits']
-
-            CCM_inputs = self.get_CCM_variable(cur_vp)
-            CCM_inputs.update({
-                    'mode': 'CCM',
-                    'gmap_features': nav_outs['gmap_embeds'],
-                    'gmap_logits': global_logits,
-                    'gmap_vp_ids': nav_inputs['gmap_vp_ids'],
-                    'txt_embeds': txt_embeds,
-                    'txt_masks': ~txt_masks,
+                # pano encoder
+                vp_inputs = self._vp_feature_variable(wp_outputs)
+                vp_inputs.update({
+                    'mode': 'panorama',
                 })
-            path_logits, global_logits, residual_logits, final_logits = self.policy.net(**CCM_inputs)
+                pano_embeds, pano_masks = self.policy.net(**vp_inputs)
+                avg_pano_embeds = torch.sum(pano_embeds * pano_masks.unsqueeze(2), 1) / \
+                                    torch.sum(pano_masks, 1, keepdim=True)
 
-            final_logits = final_logits
+                # get vp_id, vp_pos of cur_node and cand_node
+                cur_pos, cur_ori = positions, headings
+                cur_vp, cand_vp, cand_pos = [], [], []
+                for i in range(self.batch_size):
+                    cur_vp_i, cand_vp_i, cand_pos_i = self.gmaps[i].identify_node(
+                        cur_pos[i], cur_ori[i], wp_outputs['cand_angles'][i], wp_outputs['cand_distances'][i]
+                    )
+                    cur_vp.append(cur_vp_i)
+                    cand_vp.append(cand_vp_i)
+                    cand_pos.append(cand_pos_i)
 
-            nav_probs = F.softmax(final_logits, dim=-1)
-            path_probs = F.softmax(path_logits, dim=-1)
-            residual_probs = F.softmax(residual_logits, dim=-1)
-            global_probs = F.softmax(global_logits, dim=-1)
 
-            for i, gmap in enumerate(self.gmaps):
-                gmap.node_stop_scores[cur_vp[i]] = nav_probs[i, 0].data.item()
+                cur_path_ghost = []
+                for i in range(self.batch_size):
+                    cur_embeds = avg_pano_embeds[i]
+                    cand_embeds = pano_embeds[i][vp_inputs['nav_types'][i]==1]
+                    ghost_set = self.gmaps[i].update_graph(prev_vp[i], prev_ghost[i], prev_ghost_emb[i], stepk+1,
+                                                cur_vp[i], cur_pos[i], cur_embeds,
+                                                cand_vp[i], cand_pos[i], cand_embeds,)
+                    cur_path_ghost.append(ghost_set)
+
+                total_actions += self.batch_size
+                txt_masks = self._all_txt_masks[not_done_index]
+                txt_embeds = self._all_txt_embeds[not_done_index]
+                
+                MAM_inputs = self.get_MAM_variable(cur_vp, cur_path_ghost, txt_embeds, txt_masks)
+                MAM_inputs.update({
+                    'mode': 'MAM'
+                })
+                path_tokens = self.policy.net(**MAM_inputs)
+                for ei in range(self.batch_size):
+                    self.gmaps[ei].update_path_embeds(path_tokens[ei], cur_vp[ei], cur_path_ghost[ei])
+                
+                nav_inputs = self._nav_gmap_variable(cur_vp, cur_pos, cur_ori)
+                nav_inputs.update({
+                    'mode': 'navigation',
+                    'txt_embeds': txt_embeds,
+                    'txt_masks': txt_masks,
+            
+                })
+                no_vp_left = nav_inputs.pop('no_vp_left')
+                # ###################################
+                # nav_inputs['predicted_bev_fts'] = wp_outputs['predicted_bev_fts']
+                # ###################################
+                nav_outs = self.policy.net(**nav_inputs)
+                global_logits = nav_outs['global_logits']
+
+                CCM_inputs = self.get_CCM_variable(cur_vp)
+                CCM_inputs.update({
+                        'mode': 'CCM',
+                        'gmap_features': nav_outs['gmap_embeds'],
+                        'gmap_logits': global_logits,
+                        'gmap_vp_ids': nav_inputs['gmap_vp_ids'],
+                        'txt_embeds': txt_embeds,
+                        'txt_masks': ~txt_masks,
+                    })
+                path_logits, global_logits, residual_logits, final_logits = self.policy.net(**CCM_inputs)
+
+                final_logits = final_logits
+
+                nav_probs = F.softmax(final_logits, dim=-1)
+                path_probs = F.softmax(path_logits, dim=-1)
+                residual_probs = F.softmax(residual_logits, dim=-1)
+                global_probs = F.softmax(global_logits, dim=-1)
+
+                for i, gmap in enumerate(self.gmaps):
+                    gmap.node_stop_scores[cur_vp[i]] = nav_probs[i, 0].data.item()
             
 
-            a_t = final_logits.argmax(dim=-1)
+                a_t = final_logits.argmax(dim=-1)
 
-            cpu_a_t = a_t.cpu().numpy()
+                cpu_a_t = a_t.cpu().numpy()
           
-            # make equiv action
-            for i, gmap in enumerate(self.gmaps):
-                if cpu_a_t[i] == 0 or stepk == self.max_len - 1 or no_vp_left[i]:
-                    print("Stop.")
+                # make equiv action
+                for i, gmap in enumerate(self.gmaps):
+                    if cpu_a_t[i] == 0 or stepk == self.max_len - 1 or no_vp_left[i]:
+                        print("Stop.")
 
-                    self.subgoal = self.pack_action(agent_state['position'],agent_state['position'])
-                    # FastAPI send original Subgoal
-                    self._publish_subgoal_response(
-                        subgoal=self.subgoal,
-                        status="stop",
-                        timestamp=ts
-                    )
+                        self.subgoal = self.pack_action(agent_state['position'],agent_state['position'])
+                        # FastAPI send original Subgoal
+                        self._publish_subgoal_response(
+                            subgoal=self.subgoal,
+                            status="stop",
+                            timestamp=ts
+                        )
 
-                    print(batch_rel_abs_pose)
-                    exit()
-                else:
-                    ghost_vp = nav_inputs['gmap_vp_ids'][i][cpu_a_t[i]]
-                    ghost_pos = gmap.ghost_aug_pos[ghost_vp]
-                    _, front_vp = gmap.front_to_ghost_dist(ghost_vp)
+                        print(batch_rel_abs_pose)
+                        self._finish_episode(policy_net, batch_size)
+                        break
+                    else:
+                        ghost_vp = nav_inputs['gmap_vp_ids'][i][cpu_a_t[i]]
+                        ghost_pos = gmap.ghost_aug_pos[ghost_vp]
+                        _, front_vp = gmap.front_to_ghost_dist(ghost_vp)
 
-                    prev_vp[i] = front_vp
-                    prev_ghost[i] = ghost_vp
-                    prev_ghost_emb[i] = gmap.get_ghost_front_edges(ghost_vp, front_vp)
-                    if self.config['MODEL']['consume_ghost']:
-                        gmap.delete_ghost(ghost_vp)
+                        prev_vp[i] = front_vp
+                        prev_ghost[i] = ghost_vp
+                        prev_ghost_emb[i] = gmap.get_ghost_front_edges(ghost_vp, front_vp)
+                        if self.config['MODEL']['consume_ghost']:
+                            gmap.delete_ghost(ghost_vp)
 
-                    print(f"Current position:{agent_state['position']}")
-                    print(f"Planning Step {total_actions} Subgoal: {ghost_pos.tolist()}.")
-                    self.subgoal = self.pack_action(agent_state['position'],ghost_pos)
+                        print(f"Current position:{agent_state['position']}")
+                        print(f"Planning Step {total_actions} Subgoal: {ghost_pos.tolist()}.")
+                        self.subgoal = self.pack_action(agent_state['position'],ghost_pos)
 
-                    self.world_subgoal = np.array(self.subgoal['position'][1])
+                        self.world_subgoal = np.array(self.subgoal['position'][1])
 
-                    # FastAPI send new Subgoal
+                        # FastAPI send new Subgoal
 
-                    self._publish_subgoal_response(
-                        subgoal=self.subgoal,
-                        status="new_subgoal",
-                        timestamp=ts
-                    )
+                        self._publish_subgoal_response(
+                            subgoal=self.subgoal,
+                            status="new_subgoal",
+                            timestamp=ts
+                        )

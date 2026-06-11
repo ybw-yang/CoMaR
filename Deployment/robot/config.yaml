@@ -16,6 +16,7 @@ ros:
   odom_topic: "/go2_base/odometry"
   path_topic: "/viplanner/path/world_frame"
   stop_topic: "/stop"
+  instruction_topic: "/vln/instruction"
 
 sync:
   queue_size: 50

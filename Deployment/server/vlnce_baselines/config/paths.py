@@ -76,10 +76,24 @@ def build_trainer_config(config_path: Optional[os.PathLike] = None) -> Dict[str,
     il = cfg["il"]
     server = cfg["server"]
 
+    camera = cfg.get("camera", {})
+    deployment = cfg.get("deployment", {})
+
     return {
         "SEED": server["seed"],
         "Server_IP": server["server_ip"],
         "Robot_IP": server["robot_ip"],
+        "FASTAPI_PORT": int(server.get("port", 5000)),
+        "DEPLOYMENT": {
+            "reuse_spatial_memory": deployment.get("reuse_spatial_memory", True),
+            "skip_observe_when_reusing": deployment.get("skip_observe_when_reusing", True),
+        },
+        "CAMERA": {
+            "fx": float(camera.get("fx", 606.53)),
+            "fy": float(camera.get("fy", 321.41)),
+            "width": int(camera.get("width", 640)),
+            "height": int(camera.get("height", 480)),
+        },
         "MODEL": {
             "task_type": model["task_type"],
             "pretrained_path": resolve_path(paths["model_weights"]),
