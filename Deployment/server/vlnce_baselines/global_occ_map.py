@@ -26,13 +26,8 @@ from scipy.spatial.transform import Rotation as R
 class GlobalOccGeoref:
     """Anchor, ROS origin, and encode for the fused global occupancy tensor."""
 
-    def __init__(
-        self,
-        habitat_to_odom: Callable[[np.ndarray], np.ndarray],
-        debug: bool = False,
-    ):
+    def __init__(self, habitat_to_odom: Callable[[np.ndarray], np.ndarray]):
         self._habitat_to_odom = habitat_to_odom
-        self._debug = debug
         self.anchor: Optional[Dict] = None
         self.origin: Optional[Dict] = None
         self.axes: Optional[Dict] = None
@@ -147,26 +142,11 @@ class GlobalOccGeoref:
         d_sim_y = math.sin(o) * rel_x + math.cos(o) * rel_y
         return np.array([pos[0] - d_sim_y, pos[1], pos[2] - d_sim_x], dtype=np.float64)
 
-    def _cell_odom(self, row, col, map_config):
-        pos = self.anchor["pos"]
-        heading = self.anchor["heading"]
-        habitat = self._cell_corner_habitat(row, col, pos, heading, map_config)
-        odom = self._habitat_to_odom(habitat.reshape(1, 3))[0]
-        odom[2] = 0.0
-        return odom
-
-    def _ros_cell_to_odom(self, ros_row, ros_col, map_config):
-        res = float(map_config["cell_size"])
-        base = np.array([self.origin["x"], self.origin["y"], 0.0], dtype=np.float64)
-        return base + ros_col * res * self.axes["x_axis"] + ros_row * res * self.axes["y_map"]
-
     def _init_origin(self, map_config: dict) -> None:
         pos = self.anchor["pos"]
         heading = self.anchor["heading"]
         h, w = map_config["global_dim"]
         res = float(map_config["cell_size"])
-        row_c = self.grid_center_index(h)
-        col_c = self.grid_center_index(w)
 
         h00 = self._cell_corner_habitat(0, 0, pos, heading, map_config)
         h01 = self._cell_corner_habitat(0, 1, pos, heading, map_config)
@@ -206,20 +186,3 @@ class GlobalOccGeoref:
             "qz": float(quat[2]),
             "qw": float(quat[3]),
         }
-
-        if not self._debug:
-            return
-
-        center_direct = self._cell_odom(row_c, col_c, map_config)
-        center_origin = self._ros_cell_to_odom(row_c, row_c, map_config)
-        err = float(np.linalg.norm(center_direct[:2] - center_origin[:2]))
-        print(
-            "[OccMap] "
-            f"anchor_habitat=({pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f}) "
-            f"heading={heading:.3f} "
-            f"center_direct=({center_direct[0]:.3f},{center_direct[1]:.3f}) "
-            f"center_origin=({center_origin[0]:.3f},{center_origin[1]:.3f}) "
-            f"align_err={err:.4f}m "
-            f"x_axis=({x_axis[0]:.4f},{x_axis[1]:.4f}) "
-            f"y_map=({y_map[0]:.4f},{y_map[1]:.4f})"
-        )

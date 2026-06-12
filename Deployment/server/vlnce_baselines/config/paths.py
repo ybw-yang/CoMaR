@@ -90,7 +90,7 @@ def build_trainer_config(config_path: Optional[os.PathLike] = None) -> Dict[str,
             "skip_observe_when_reusing": deployment.get("skip_observe_when_reusing", True),
             "save_step_viz": deployment.get("save_step_viz", False),
             "save_detailed_viz": deployment.get("save_detailed_viz", False),
-            "occ_grid_debug": deployment.get("occ_grid_debug", False),
+            "occupancy_height_thresh": float(deployment.get("occupancy_height_thresh", 0.0)),
         },
         "CAMERA": {
             "fx": float(camera.get("fx", 606.53)),

@@ -316,13 +316,6 @@ class VLNNode(Node):
                 waypoints, status, resp_ts = extracted
                 path_frame = odom_msg.header.frame_id or "odom"
                 occupancy_grid = result_data.get("occupancy_grid")
-                depth_debug = result_data.get("depth_debug")
-                if depth_debug and self.comm_debug:
-                    self._comm_log(
-                        f"RX #{req_id} depth_m=[{depth_debug.get('m_min', 0):.2f},"
-                        f"{depth_debug.get('m_max', 0):.2f}] "
-                        f"valid={depth_debug.get('valid_ratio', 0)*100:.0f}%"
-                    )
                 if occupancy_grid:
                     self.publish_occupancy_grid(
                         occupancy_grid,

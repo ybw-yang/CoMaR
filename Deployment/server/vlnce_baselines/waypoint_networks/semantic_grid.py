@@ -122,7 +122,7 @@ class SemanticGrid(object):
         for i in range(occup_grid.shape[1]): # sequence
             new_proj_grid = occup_grid[:,i,:,:,:]
             mul_proj_grid = new_proj_grid * self.occupancy_grid
-            normalization_grid = torch.sum(mul_proj_grid, dim=1, keepdim=True)
+            normalization_grid = torch.sum(mul_proj_grid, dim=1, keepdim=True).clamp(min=1e-6)
             self.occupancy_grid = mul_proj_grid / normalization_grid.repeat(1, occup_grid.shape[2], 1, 1)
             step_occup_grid[:,i,:,:,:] = self.occupancy_grid.clone()
 
@@ -133,7 +133,7 @@ class SemanticGrid(object):
         for i in range(segm_grid.shape[1]): # sequence
             new_proj_grid = segm_grid[:,i,:,:,:]
             mul_proj_grid = new_proj_grid * self.semantic_grid
-            normalization_grid = torch.sum(mul_proj_grid, dim=1, keepdim=True)
+            normalization_grid = torch.sum(mul_proj_grid, dim=1, keepdim=True).clamp(min=1e-6)
             self.semantic_grid = mul_proj_grid / normalization_grid.repeat(1, segm_grid.shape[2], 1, 1)
             step_segm_grid[:,i,:,:,:] = self.semantic_grid.clone()
 

@@ -176,11 +176,6 @@ class RLTrainer():
         if self._comm_debug_enabled():
             print(f"[Comm] {message}")
 
-    def _occ_grid_debug_enabled(self) -> bool:
-        if self._comm_debug_enabled():
-            return True
-        return bool(self.config.get("DEPLOYMENT", {}).get("occ_grid_debug", False))
-
     def _summarize_subgoal(self, subgoal: Any) -> str:
         if not isinstance(subgoal, dict):
             return str(subgoal)[:120]
@@ -425,21 +420,9 @@ class RLTrainer():
         if self._occ_georef.anchor is None:
             self._occ_georef.start_episode(habitat_pos, pose, map_config, batch_idx=batch_idx)
             abs_poses[batch_idx] = [pose]
-            if self._occ_grid_debug_enabled():
-                print(f"[OccMap] start_episode sim_pose=({pose[0]:.3f},{pose[1]:.3f},{pose[2]:.3f})")
             return self._occ_georef.transformer_rel_pose(pose)
         abs_poses[batch_idx].append(pose)
-        rel_raw = GlobalOccGeoref.fusion_rel_pose(abs_poses[batch_idx][-1], abs_poses[batch_idx][0])
-        rel = self._occ_georef.transformer_rel_pose(pose)
-        if self._occ_grid_debug_enabled():
-            print(
-                "[OccMap] "
-                f"step_pose=({pose[0]:.3f},{pose[1]:.3f},{pose[2]:.3f}) "
-                f"rel_raw=({rel_raw[0]:.3f},{rel_raw[1]:.3f},{rel_raw[2]:.3f}) "
-                f"rel_deg={math.degrees(rel_raw[2]):.1f} "
-                f"transform_deg={math.degrees(rel[2]):.1f}"
-            )
-        return rel
+        return self._occ_georef.transformer_rel_pose(pose)
 
     def _odom_to_location(self, odom_dict: dict) -> dict:
         # 只取你 transform_pose 需要的字段
@@ -598,8 +581,6 @@ class RLTrainer():
             "status": status,
             "subgoal": subgoal,
         }
-        if getattr(self, "_latest_depth_debug", None) is not None:
-            payload["depth_debug"] = deepcopy(self._latest_depth_debug)
         if getattr(self, "_latest_occupancy_grid", None) is not None:
             payload["occupancy_grid"] = deepcopy(self._latest_occupancy_grid)
 
@@ -929,9 +910,7 @@ class RLTrainer():
     def pack_action(self, cpos, gpos):
         pose_data = np.array([[cpos[0], cpos[1], cpos[2]], [gpos[0], gpos[1], gpos[2]]])
         transformed_data = self.cood_align_re(pose_data, T=np.array([[ 0,  0, -1],[-1,  0,  0],[ 0,  1,  0]]))
-        print(f"first frame path coordinate: {transformed_data}")
         transformed_data = self.world_coordinate(transformed_data)
-        print(f"world path coordinate: {transformed_data} \n")
         return transformed_data
 
 
@@ -990,11 +969,6 @@ class RLTrainer():
 
         target_pos = np.array([x, y, z])
 
-        print(
-            f"[Observation Rotate] env={observe_environment}, "
-            f"angle={angle_deg:.1f}°, send pos={target_pos.tolist()}"
-        )
-
         # 构造 subgoal（起点终点一样即可，前端不考虑位移）
         subgoal = self.pack_action(
             cpos=cur_pos,
@@ -1040,7 +1014,10 @@ class RLTrainer():
         hfov = 2 * np.arctan(W / (2 * fx))
         vfov = 2 * np.arctan(H / (2 * fy))
 
-        map_config={'hfov':hfov,'vfov':vfov,'global_dim':(512,512),'grid_dim':(192,192),'heatmap_size':192,'cell_size':0.05,'img_segm_size':(128,128),'spatial_labels':3,'object_labels':27,'img_size':[256,256],'occupancy_height_thresh':-1.0,'norm_depth':True}
+        height_thresh = float(
+            self.config.get("DEPLOYMENT", {}).get("occupancy_height_thresh", 0.0)
+        )
+        map_config={'hfov':hfov,'vfov':vfov,'global_dim':(512,512),'grid_dim':(192,192),'heatmap_size':192,'cell_size':0.05,'img_segm_size':(128,128),'spatial_labels':3,'object_labels':27,'img_size':[256,256],'occupancy_height_thresh':height_thresh,'norm_depth':True}
         # 3d info
         xs, ys = torch.tensor(np.array(np.meshgrid(np.linspace(-1,1,map_config['img_size'][0]), np.linspace(1,-1,map_config['img_size'][1]))), device=self.device)
 
@@ -1065,10 +1042,7 @@ class RLTrainer():
         sg_map_global = None
         self._latest_occupancy_grid = None
         self._latest_depth_debug = None
-        self._occ_georef = GlobalOccGeoref(
-            self._habitat_to_odom,
-            debug=self._occ_grid_debug_enabled(),
-        )
+        self._occ_georef = GlobalOccGeoref(self._habitat_to_odom)
         self._map_session_abs_poses = [[] for _ in range(self.batch_size)]
         self._current_odom_frame = "odom"
 
@@ -1135,21 +1109,17 @@ class RLTrainer():
                         skip_planning_step = True
                         break
 
-                    print(f"Current world coordinate: {location['position']}")
-                    cur_location_world=np.array([location['position']['x'], location['position']['y'], location['position']['z']])
+                    cur_location_world = np.array(
+                        [location['position']['x'], location['position']['y'], location['position']['z']]
+                    )
                     self._current_odom_frame = location.get("frame_id", "odom")
 
                     raw_depth = np.array(depth, dtype=np.float32)
                     depth = self._depth_to_meters(raw_depth)
-                    self._latest_depth_debug = self._compute_depth_stats(raw_depth, depth)
-                    if self._comm_debug_enabled() or self._save_step_viz():
-                        d = self._latest_depth_debug
-                        print(
-                            "[Depth] "
-                            f"unit={d['unit']} raw=[{d['raw_min']:.1f},{d['raw_max']:.1f}] "
-                            f"m=[{d['m_min']:.2f},{d['m_max']:.2f}] "
-                            f"median={d['m_median']:.2f}m valid={d['valid_ratio']*100:.1f}%"
-                        )
+                    if self._save_step_viz():
+                        self._latest_depth_debug = self._compute_depth_stats(raw_depth, depth)
+                    else:
+                        self._latest_depth_debug = None
                     depth = torch.tensor(depth)
 
                     pos, head_vec = self.transform_pose(location)
@@ -1224,14 +1194,6 @@ class RLTrainer():
                             float(agent_pose[1]),
                             theta,
                         )
-
-                        if self._occ_grid_debug_enabled():
-                            print(
-                                "[OccMap] "
-                                f"observe={observe_environment} "
-                                f"heading_scalar={math.degrees(float(headings[b])):.1f}deg "
-                                f"heading_sim={math.degrees(float(agent_pose[2])):.1f}deg"
-                            )
 
                         rel_abs_pose = self._record_map_fusion_pose(
                             b,

@@ -29,8 +29,9 @@ deployment:
   save_step_viz: true
   # Save extra heatmap/segmentation dumps each planning step (slow; for debugging only).
   save_detailed_viz: false
-  # Log occupancy grid vs odom alignment ([OccOrigin] / [OccAlign]).
-  occ_grid_debug: true
+  # Camera-frame height split for depth→occ/free (y>thresh=occupied, y<=thresh=free).
+  # Log showed y in [-0.52, 1.0]; thresh=-1.0 labeled 100% occupied (free_label=0).
+  occupancy_height_thresh: -0.4
 
 paths:
   # Weights under /home/bowei/deployment (see README / Google Drive)
