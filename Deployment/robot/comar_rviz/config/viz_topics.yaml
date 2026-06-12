@@ -11,10 +11,12 @@ turtlebot3:
   robot_description_topic: /robot_description
 
 unitree_go2:
-  fixed_frame: world
+  fixed_frame: odom
   rgb_topic: /camera/rgb/image_raw
   depth_topic: /camera/depth/image_raw
-  odom_topic: /go2_base/odometry
+  odom_topic: /odom
   path_topic: /viplanner/path/world_frame
+  occupancy_topic: /comar/occupancy_grid
+  goal_marker_topic: /comar/goal_marker
   stop_topic: /stop
   cmd_vel_topic: /api/sport/request

@@ -7,16 +7,17 @@ server:
   robot_ip: "10.18.33.141"
   port: 5000
   # Log HTTP /process request and response details ([Comm] prefix).
-  comm_debug: true
+  comm_debug: false
 
-# RGB camera intrinsics for deployment (raw image size + focal lengths in pixels).
-# Example for 640x480: fx=606.53, fy=321.41
-# Example for 1280x720: fx=909.80, fy=642.11
+# RGB camera intrinsics for deployment (from /camera/rgb/camera_info).
+# K: fx=fy=530.47, cx=320.5, cy=240.5, 640x480
 camera:
-  fx: 606.53
-  fy: 321.41
-  width: 640
-  height: 480
+  fx: 346
+  fy: 350
+  width: 1200
+  height: 680
+  # Depth unit from robot: auto (detect), mm (uint16 millimeters), or m (32FC1 meters)
+  depth_unit: auto
 
 # Cross-episode spatial memory for continuous deployment in the same environment.
 deployment:
@@ -24,6 +25,12 @@ deployment:
   reuse_spatial_memory: true
   # Skip the initial observe_rotate phase when spatial memory already exists.
   skip_observe_when_reusing: true
+  # Save per-step RGB/depth/map panel to paths.output_dir (slow; for debugging only).
+  save_step_viz: true
+  # Save extra heatmap/segmentation dumps each planning step (slow; for debugging only).
+  save_detailed_viz: false
+  # Log occupancy grid vs odom alignment ([OccOrigin] / [OccAlign]).
+  occ_grid_debug: true
 
 paths:
   # Weights under /home/bowei/deployment (see README / Google Drive)

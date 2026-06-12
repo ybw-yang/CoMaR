@@ -10,9 +10,10 @@ from rclpy.node import Node
 import message_filters
 
 from sensor_msgs.msg import Image
-from nav_msgs.msg import Odometry, Path
+from nav_msgs.msg import Odometry, Path, OccupancyGrid
 from std_msgs.msg import Header, Int8, String
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Point, Pose
+from visualization_msgs.msg import Marker
 
 import cv2
 from cv_bridge import CvBridge
@@ -38,7 +39,15 @@ class VLNNode(Node):
         self.bridge = CvBridge()
 
         self.path_pub = self.create_publisher(Path, ros_cfg["path_topic"], 1)
+        self.occupancy_pub = self.create_publisher(
+            OccupancyGrid, ros_cfg.get("occupancy_topic", "/comar/occupancy_grid"), 1
+        )
+        self.goal_marker_pub = self.create_publisher(
+            Marker, ros_cfg.get("goal_marker_topic", "/comar/goal_marker"), 1
+        )
         self.stop_pub = self.create_publisher(Int8, ros_cfg["stop_topic"], 1)
+        # Optional override for occupancy frame; leave empty to use server world frame.
+        self.occupancy_frame_id = ros_cfg.get("occupancy_frame_id")
 
         rgb_topic = ros_cfg["rgb_topic"]
         depth_topic = ros_cfg["depth_topic"]
@@ -69,6 +78,8 @@ class VLNNode(Node):
         self.request_in_flight = False  # 是否有 HTTP 请求在等待响应
         self.pending_send = False       # 等待期间是否有新数据到来
         self.current_instruction = ""
+        self.last_waypoints = None
+        self.last_path_frame = "odom"
         self.comm_debug = bool(self.config.get("debug", {}).get("comm_debug", False))
         self._comm_seq = 0
 
@@ -95,17 +106,86 @@ class VLNNode(Node):
             preview += "..."
         return repr(preview)
 
-    def publish_path(self, waypoints, header=Header()):
+    def publish_path(self, waypoints, header=Header(), frame_id=None):
+        if not waypoints or len(waypoints) < 2:
+            self.get_logger().warn(f"Skip path publish: invalid waypoints={waypoints}")
+            return
+
+        path_frame = frame_id or header.frame_id or "odom"
         path_msg = Path()
         path_msg.header.stamp = header.stamp
-        path_msg.header.frame_id = 'world'
+        path_msg.header.frame_id = path_frame
         for waypoint in waypoints:
             pose = PoseStamped()
+            pose.header.stamp = header.stamp
+            pose.header.frame_id = path_frame
             pose.pose.position.x = float(waypoint[0])
             pose.pose.position.y = float(waypoint[1])
             pose.pose.position.z = float(waypoint[2])
+            pose.pose.orientation.w = 1.0
             path_msg.poses.append(pose)
         self.path_pub.publish(path_msg)
+        self.last_waypoints = waypoints
+        self.last_path_frame = path_frame
+
+    def publish_goal_marker(self, waypoints, header=Header(), frame_id=None):
+        if not waypoints or len(waypoints) < 2:
+            return
+        goal = waypoints[1]
+        marker_frame = frame_id or header.frame_id or "odom"
+        marker = Marker()
+        marker.header.stamp = header.stamp
+        marker.header.frame_id = marker_frame
+        marker.ns = "comar_goal"
+        marker.id = 0
+        marker.type = Marker.SPHERE
+        marker.action = Marker.ADD
+        marker.pose.position.x = float(goal[0])
+        marker.pose.position.y = float(goal[1])
+        marker.pose.position.z = float(goal[2])
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = 0.35
+        marker.scale.y = 0.35
+        marker.scale.z = 0.35
+        marker.color.r = 0.1
+        marker.color.g = 1.0
+        marker.color.b = 0.2
+        marker.color.a = 0.9
+        self.goal_marker_pub.publish(marker)
+
+    def publish_occupancy_grid(self, grid_dict, header=Header(), frame_id=None):
+        if not isinstance(grid_dict, dict):
+            return
+        data = grid_dict.get("data")
+        if not data:
+            return
+
+        grid_frame = grid_dict.get("frame_id") or frame_id or self.occupancy_frame_id
+        if not grid_frame:
+            self.get_logger().warn("Skip occupancy publish: frame_id is unknown.")
+            return
+
+        msg = OccupancyGrid()
+        msg.header.stamp = header.stamp
+        msg.header.frame_id = grid_frame
+        msg.info.resolution = float(grid_dict.get("resolution", 0.05))
+        msg.info.width = int(grid_dict.get("width", 0))
+        msg.info.height = int(grid_dict.get("height", 0))
+        origin = grid_dict.get("origin", {})
+        msg.info.origin.position.x = float(origin.get("x", 0.0))
+        msg.info.origin.position.y = float(origin.get("y", 0.0))
+        msg.info.origin.position.z = float(origin.get("z", 0.0))
+        msg.info.origin.orientation.x = float(origin.get("qx", 0.0))
+        msg.info.origin.orientation.y = float(origin.get("qy", 0.0))
+        msg.info.origin.orientation.z = float(origin.get("qz", 0.0))
+        msg.info.origin.orientation.w = float(origin.get("qw", 1.0))
+        msg.data = [int(v) for v in data]
+        self.occupancy_pub.publish(msg)
+        self._comm_log(
+            f"Published occupancy_grid frame={grid_frame} "
+            f"origin=({msg.info.origin.position.x:.2f}, {msg.info.origin.position.y:.2f}) "
+            f"size={msg.info.width}x{msg.info.height} res={msg.info.resolution}"
+        )
 
     def _extract_subgoal(self, result_data: dict):
         """
@@ -234,6 +314,21 @@ class VLNNode(Node):
                     return
 
                 waypoints, status, resp_ts = extracted
+                path_frame = odom_msg.header.frame_id or "odom"
+                occupancy_grid = result_data.get("occupancy_grid")
+                depth_debug = result_data.get("depth_debug")
+                if depth_debug and self.comm_debug:
+                    self._comm_log(
+                        f"RX #{req_id} depth_m=[{depth_debug.get('m_min', 0):.2f},"
+                        f"{depth_debug.get('m_max', 0):.2f}] "
+                        f"valid={depth_debug.get('valid_ratio', 0)*100:.0f}%"
+                    )
+                if occupancy_grid:
+                    self.publish_occupancy_grid(
+                        occupancy_grid,
+                        header=odom_msg.header,
+                        frame_id=occupancy_grid.get("frame_id"),
+                    )
                 if status not in ("waiting_instruction", "keep_subgoal"):
                     self._comm_log(
                         f"RX #{req_id} subgoal={waypoints} resp_ts={resp_ts}"
@@ -244,16 +339,32 @@ class VLNNode(Node):
                         "Publish to instruction topic to start navigation."
                     )
                 elif status == "keep_subgoal":
-                    self.get_logger().info("Status indicates to keep current subgoal; not publishing new path.")
+                    self.get_logger().info("Keeping current subgoal; republishing last path/marker.")
+                    if self.last_waypoints is not None:
+                        self.publish_path(
+                            self.last_waypoints,
+                            header=odom_msg.header,
+                            frame_id=self.last_path_frame,
+                        )
+                        self.publish_goal_marker(
+                            self.last_waypoints,
+                            header=odom_msg.header,
+                            frame_id=self.last_path_frame,
+                        )
+                    else:
+                        self.publish_path(waypoints, header=odom_msg.header, frame_id=path_frame)
+                        self.publish_goal_marker(waypoints, header=odom_msg.header, frame_id=path_frame)
                 elif status == "observe_rotate":
                     msg.data = 1
                     self.stop_pub.publish(msg)
-                    self.publish_path(waypoints, header=rgb_msg.header)
+                    self.publish_path(waypoints, header=odom_msg.header, frame_id=path_frame)
+                    self.publish_goal_marker(waypoints, header=odom_msg.header, frame_id=path_frame)
                     self.get_logger().info(f"Published Observe & Rotate Path: {waypoints}.")
                 elif status == "new_subgoal":
                     msg.data = 0
                     self.stop_pub.publish(msg)
-                    self.publish_path(waypoints, header=rgb_msg.header)
+                    self.publish_path(waypoints, header=odom_msg.header, frame_id=path_frame)
+                    self.publish_goal_marker(waypoints, header=odom_msg.header, frame_id=path_frame)
                     self.get_logger().info(f"Published Subgoal: {waypoints}.")
                 elif status == "stop":
                     msg.data = 2

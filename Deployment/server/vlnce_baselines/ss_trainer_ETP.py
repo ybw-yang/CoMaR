@@ -46,6 +46,7 @@ from .utils import (
     length2mask, dir_angle_feature_with_ele )
 from vlnce_baselines.common.utils import dis_to_con, gather_list_and_concat
 from vlnce_baselines.waypoint_networks.semantic_grid import SemanticGrid
+from vlnce_baselines.global_occ_map import GlobalOccGeoref
 from vlnce_baselines.waypoint_networks import get_img_segmentor_from_options
 from vlnce_baselines.waypoint_networks.resnetUnet import ResNetUNet
 import vlnce_baselines.waypoint_networks.viz_utils as viz_utils
@@ -74,6 +75,10 @@ class RLTrainer():
         self.max_len = int(config['IL']['max_traj_len']) #  * 0.97 transfered gt path got 0.96 spl
         self.config = config
         self.batch_size = 1
+        self.T_first = None
+        self.position_first = None
+        self.orientation_first = None
+        self._spatial_memory_initialized = False
 
     def load_checkpoint(self, checkpoint_path, *args, **kwargs) -> Dict:
         return torch.load(checkpoint_path, *args, **kwargs)
@@ -170,6 +175,11 @@ class RLTrainer():
     def _comm_log(self, message: str) -> None:
         if self._comm_debug_enabled():
             print(f"[Comm] {message}")
+
+    def _occ_grid_debug_enabled(self) -> bool:
+        if self._comm_debug_enabled():
+            return True
+        return bool(self.config.get("DEPLOYMENT", {}).get("occ_grid_debug", False))
 
     def _summarize_subgoal(self, subgoal: Any) -> str:
         if not isinstance(subgoal, dict):
@@ -312,11 +322,131 @@ class RLTrainer():
             raise ValueError("Failed to decode depth png")
         return depth.astype(np.float32)
 
+    def _depth_to_meters(self, depth_np: np.ndarray) -> np.ndarray:
+        """Convert raw depth to meters. Auto-detect mm vs m when unit is 'auto'."""
+        depth = np.array(depth_np, dtype=np.float32)
+        depth[~np.isfinite(depth)] = 0.0
+
+        camera_cfg = self.config.get("CAMERA", {})
+        unit = str(camera_cfg.get("depth_unit", "auto")).lower()
+        valid = depth > 0
+        if np.any(valid):
+            if unit == "mm":
+                depth = depth * 0.001
+            elif unit == "m":
+                pass
+            elif np.median(depth[valid]) > 20.0:
+                depth = depth * 0.001
+
+        depth[depth > 10.0] = 0.0
+        return depth
+
+    def _nearest_valid_depth(self, depth: torch.Tensor, default: float = 5.0) -> float:
+        valid = depth[depth > 0.01]
+        if valid.numel() == 0:
+            print(
+                "[Depth] Warning: no valid depth pixels after filtering; "
+                f"using default collision_distance={default}m"
+            )
+            return default
+        return valid.min().item()
+
+    def _compute_depth_stats(self, raw_depth: np.ndarray, depth_m: np.ndarray) -> dict:
+        raw = np.array(raw_depth, dtype=np.float32)
+        meters = np.array(depth_m, dtype=np.float32)
+        raw_valid = raw[np.isfinite(raw) & (raw > 0)]
+        m_valid = meters[np.isfinite(meters) & (meters > 0.01)]
+        unit = str(self.config.get("CAMERA", {}).get("depth_unit", "auto"))
+        if unit == "auto" and raw_valid.size > 0 and np.median(raw_valid) > 20.0:
+            unit = "mm (auto)"
+        elif unit == "auto":
+            unit = "m (auto)"
+        return {
+            "unit": unit,
+            "raw_min": float(raw_valid.min()) if raw_valid.size else 0.0,
+            "raw_max": float(raw_valid.max()) if raw_valid.size else 0.0,
+            "raw_median": float(np.median(raw_valid)) if raw_valid.size else 0.0,
+            "m_min": float(m_valid.min()) if m_valid.size else 0.0,
+            "m_max": float(m_valid.max()) if m_valid.size else 0.0,
+            "m_median": float(np.median(m_valid)) if m_valid.size else 0.0,
+            "valid_ratio": float(m_valid.size / meters.size) if meters.size else 0.0,
+        }
+
+    def _depth_colormap_rgb(self, depth_m: np.ndarray) -> np.ndarray:
+        """Normalize depth in meters to a JET colormap image (RGB uint8)."""
+        valid = depth_m[(depth_m > 0.01) & np.isfinite(depth_m)]
+        if valid.size == 0:
+            return np.zeros((*depth_m.shape, 3), dtype=np.uint8)
+        vmin = float(np.percentile(valid, 5))
+        vmax = float(np.percentile(valid, 95))
+        if vmax <= vmin:
+            vmax = vmin + 0.5
+        norm = np.clip((depth_m - vmin) / (vmax - vmin), 0.0, 1.0)
+        vis = (norm * 255.0).astype(np.uint8)
+        vis_bgr = cv2.applyColorMap(vis, cv2.COLORMAP_JET)
+        return cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
+
+    def _habitat_to_odom(self, points: np.ndarray) -> np.ndarray:
+        pts = np.asarray(points, dtype=np.float64)
+        if pts.ndim == 1:
+            pts = pts.reshape(1, 3)
+        aligned = self.cood_align_re(
+            pts,
+            T=np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]]),
+        )
+        return np.asarray(self.world_coordinate(aligned)["position"], dtype=np.float64)
+
+    def _reset_map_pose_session(self, batch_size: int) -> None:
+        self._map_session_abs_poses = [[] for _ in range(batch_size)]
+
+    def _clear_fusion_grid(self, sg_map_global, map_config: dict) -> None:
+        labels = map_config["spatial_labels"]
+        obj_labels = map_config["object_labels"]
+        sg_map_global.occupancy_grid.fill_(1.0 / labels)
+        sg_map_global.semantic_grid.fill_(1.0 / obj_labels)
+
+    def _habitat_agent_state(self, habitat_pos, transformed_pose: dict) -> dict:
+        """Build habitat agent_state using the full aligned orientation quaternion."""
+        ori = transformed_pose["orientation"]
+        rotation = np.quaternion(
+            float(ori["w"]),
+            float(ori["x"]),
+            float(ori["y"]),
+            float(ori["z"]),
+        )
+        return {
+            "position": np.asarray(habitat_pos, dtype=np.float64),
+            "rotation": rotation,
+        }
+
+    def _record_map_fusion_pose(self, batch_idx, abs_poses, agent_pose, habitat_pos, map_config):
+        """Keep abs_poses[0] aligned with the fixed ROS / fusion anchor."""
+        pose = (float(agent_pose[0]), float(agent_pose[1]), float(agent_pose[2]))
+        if self._occ_georef.anchor is None:
+            self._occ_georef.start_episode(habitat_pos, pose, map_config, batch_idx=batch_idx)
+            abs_poses[batch_idx] = [pose]
+            if self._occ_grid_debug_enabled():
+                print(f"[OccMap] start_episode sim_pose=({pose[0]:.3f},{pose[1]:.3f},{pose[2]:.3f})")
+            return self._occ_georef.transformer_rel_pose(pose)
+        abs_poses[batch_idx].append(pose)
+        rel_raw = GlobalOccGeoref.fusion_rel_pose(abs_poses[batch_idx][-1], abs_poses[batch_idx][0])
+        rel = self._occ_georef.transformer_rel_pose(pose)
+        if self._occ_grid_debug_enabled():
+            print(
+                "[OccMap] "
+                f"step_pose=({pose[0]:.3f},{pose[1]:.3f},{pose[2]:.3f}) "
+                f"rel_raw=({rel_raw[0]:.3f},{rel_raw[1]:.3f},{rel_raw[2]:.3f}) "
+                f"rel_deg={math.degrees(rel_raw[2]):.1f} "
+                f"transform_deg={math.degrees(rel[2]):.1f}"
+            )
+        return rel
+
     def _odom_to_location(self, odom_dict: dict) -> dict:
         # 只取你 transform_pose 需要的字段
         pos = odom_dict.get("position", {})
         ori = odom_dict.get("orientation", {})
         return {
+            "frame_id": str(odom_dict.get("frame_id", "odom")),
             "position": {
                 "x": float(pos.get("x", 0.0)),
                 "y": float(pos.get("y", 0.0)),
@@ -373,6 +503,12 @@ class RLTrainer():
     def _skip_observe_when_reusing(self) -> bool:
         return self.config.get("DEPLOYMENT", {}).get("skip_observe_when_reusing", True)
 
+    def _save_step_viz(self) -> bool:
+        return self.config.get("DEPLOYMENT", {}).get("save_step_viz", False)
+
+    def _save_detailed_viz(self) -> bool:
+        return self.config.get("DEPLOYMENT", {}).get("save_detailed_viz", False)
+
     def _reset_task_graph(self, batch_size):
         have_real_pos = False
         ghost_aug = 0
@@ -409,6 +545,15 @@ class RLTrainer():
             return 9
         return 0
 
+    def _restart_navigation_step(self, batch_size):
+        """Reset per-step buffers when a new instruction starts mid-rollout."""
+        return {
+            "abs_poses": [[] for _ in range(batch_size)],
+            "positions": [None for _ in range(batch_size)],
+            "headings": [None for _ in range(batch_size)],
+            "observations": [{} for _ in range(batch_size)],
+        }
+
     def _try_update_instruction(self, instruction: str, policy_net, batch_size) -> bool:
         instruction = instruction.strip()
         if not instruction:
@@ -421,8 +566,11 @@ class RLTrainer():
         self._all_txt_ids, self._all_txt_masks, self._all_txt_embeds = (
             self._encode_instruction_embeds(instruction)
         )
+        self._reset_map_pose_session(batch_size)
         if self._reuse_spatial_memory():
             self._reset_task_graph(batch_size)
+            if getattr(self, "_occ_georef", None) is not None:
+                self._occ_georef.reset()
             print("[Spatial] Reusing SemanticGrid and feature fields for new instruction.")
         else:
             self._reset_navigation_state(policy_net, batch_size)
@@ -448,8 +596,12 @@ class RLTrainer():
         payload = {
             "timestamp": timestamp,
             "status": status,
-            "subgoal": subgoal
+            "subgoal": subgoal,
         }
+        if getattr(self, "_latest_depth_debug", None) is not None:
+            payload["depth_debug"] = deepcopy(self._latest_depth_debug)
+        if getattr(self, "_latest_occupancy_grid", None) is not None:
+            payload["occupancy_grid"] = deepcopy(self._latest_occupancy_grid)
 
         # cache
         with self._subgoal_lock:
@@ -911,6 +1063,14 @@ class RLTrainer():
 
         self._spatial_memory_initialized = False
         sg_map_global = None
+        self._latest_occupancy_grid = None
+        self._latest_depth_debug = None
+        self._occ_georef = GlobalOccGeoref(
+            self._habitat_to_odom,
+            debug=self._occ_grid_debug_enabled(),
+        )
+        self._map_session_abs_poses = [[] for _ in range(self.batch_size)]
+        self._current_odom_frame = "odom"
 
         while True:
             if not self._reuse_spatial_memory() or sg_map_global is None:
@@ -922,6 +1082,8 @@ class RLTrainer():
                     spatial_labels=map_config['spatial_labels'],
                     object_labels=map_config['object_labels'],
                 )
+                self._occ_georef.reset()
+                self._reset_map_pose_session(self.batch_size)
                 if not self._reuse_spatial_memory():
                     self._spatial_memory_initialized = False
 
@@ -930,17 +1092,19 @@ class RLTrainer():
             prev_ghost = self.prev_ghost
             prev_ghost_emb = self.prev_ghost_emb
 
-            abs_poses = [[] for b in range(self.batch_size)]
+            abs_poses = self._map_session_abs_poses
             positions = [None for b in range(self.batch_size)]
             headings = [None for b in range(self.batch_size)]
+            habitat_transformed = [None for b in range(self.batch_size)]
             observations = [{} for b in range(self.batch_size)]
             observe_environment = self._initial_observe_count()
 
             if not self._reuse_spatial_memory():
                 self.T_first = None
 
-            for stepk in range(self.max_len):
-            # agent's current position and heading
+            stepk = 0
+            while stepk < self.max_len:
+                # agent's current position and heading
                 observe_environment += 1
                 cur_location_world = None
                 skip_planning_step = False
@@ -955,6 +1119,12 @@ class RLTrainer():
                             prev_vp = self.prev_vp
                             prev_ghost = self.prev_ghost
                             prev_ghost_emb = self.prev_ghost_emb
+                            step_buffers = self._restart_navigation_step(batch_size)
+                            positions = step_buffers["positions"]
+                            headings = step_buffers["headings"]
+                            habitat_transformed = [None for b in range(batch_size)]
+                            observations = step_buffers["observations"]
+                            stepk = 0
 
                     if not self._current_instruction:
                         self._publish_subgoal_response(
@@ -967,20 +1137,29 @@ class RLTrainer():
 
                     print(f"Current world coordinate: {location['position']}")
                     cur_location_world=np.array([location['position']['x'], location['position']['y'], location['position']['z']])
+                    self._current_odom_frame = location.get("frame_id", "odom")
 
-                    depth = np.array(depth, dtype=np.float32) * 0.001 # raw depth image is in mm
-                    depth[~np.isfinite(depth)] = 0
-                    depth[depth > 10] = 0.0
+                    raw_depth = np.array(depth, dtype=np.float32)
+                    depth = self._depth_to_meters(raw_depth)
+                    self._latest_depth_debug = self._compute_depth_stats(raw_depth, depth)
+                    if self._comm_debug_enabled() or self._save_step_viz():
+                        d = self._latest_depth_debug
+                        print(
+                            "[Depth] "
+                            f"unit={d['unit']} raw=[{d['raw_min']:.1f},{d['raw_max']:.1f}] "
+                            f"m=[{d['m_min']:.2f},{d['m_max']:.2f}] "
+                            f"median={d['m_median']:.2f}m valid={d['valid_ratio']*100:.1f}%"
+                        )
                     depth = torch.tensor(depth)
 
-               
                     pos, head_vec = self.transform_pose(location)
+                    habitat_transformed[ob_i] = pos
                     positions[ob_i] = np.array([pos['position']['x'], 0.33 ,pos['position']['z']]) # Robot height 0.88m
                     headings[ob_i] = (2*math.pi+head_vec)%(2*math.pi)
 
                     observations[ob_i]['rgb'] = F.interpolate(img.unsqueeze(0).permute(0,3,1,2), size=map_config['img_size'], mode='nearest').permute(0,2,3,1).squeeze(0)
                     observations[ob_i]['depth'] =  F.interpolate(depth.unsqueeze(0).unsqueeze(0), size=map_config['img_size'], mode='nearest').squeeze(0).squeeze(0)
-                    collision_distance = depth[depth>0.01].min().item()
+                    collision_distance = self._nearest_valid_depth(depth, default=collision_distance)
 
                     if stepk == 0:
                         policy_net.vln_bert.feature_fields.initialize_camera_setting(hfov=hfov, vfov=vfov)
@@ -1011,6 +1190,9 @@ class RLTrainer():
                             ##################################
                         img = observations[b]['rgb'].to(self.device)
                         depth = observations[b]['depth'].to(self.device).to(torch.float32)
+                        fusion_agent_state = self._habitat_agent_state(
+                            positions[b], habitat_transformed[b]
+                        )
                         q1 = math.cos(headings[b]/2)
                         q2 = math.sin(headings[b]/2)
                         rotation = np.quaternion(q1,0,q2,0)
@@ -1035,22 +1217,43 @@ class RLTrainer():
                         local3D_step = utils.depth_to_3D(depth_abs, map_config['img_size'], xs, ys, inv_K)
                         batch_local3D_step.append(local3D_step)
 
-                        agent_pose, y_height = utils.get_sim_location(agent_state=agent_state)
+                        agent_pose, y_height = utils.get_sim_location(agent_state=fusion_agent_state)
+                        theta = self._occ_georef.track_heading(b, agent_pose[2])
+                        agent_pose = (
+                            float(agent_pose[0]),
+                            float(agent_pose[1]),
+                            theta,
+                        )
 
-                        if len(abs_poses[b]) < stepk+1:
-                            abs_poses[b].append(agent_pose)
-                        else:
-                            abs_poses[b][stepk] = agent_pose
+                        if self._occ_grid_debug_enabled():
+                            print(
+                                "[OccMap] "
+                                f"observe={observe_environment} "
+                                f"heading_scalar={math.degrees(float(headings[b])):.1f}deg "
+                                f"heading_sim={math.degrees(float(agent_pose[2])):.1f}deg"
+                            )
 
-                        # Keep track of the agent's relative pose from the initial position
-                        rel_abs_pose = utils.get_rel_pose(pos2=abs_poses[b][stepk], pos1=abs_poses[b][0])
+                        rel_abs_pose = self._record_map_fusion_pose(
+                            b,
+                            abs_poses,
+                            agent_pose,
+                            positions[b],
+                            map_config,
+                        )
+                        if len(abs_poses[b]) == 1 and self._reuse_spatial_memory():
+                            self._clear_fusion_grid(sg_map_global, map_config)
                         _rel_abs_pose = torch.Tensor(rel_abs_pose).unsqueeze(0).to(torch.float16)
                         _rel_abs_pose = _rel_abs_pose.to(self.device)
                         batch_rel_abs_pose.append(_rel_abs_pose)
 
                     if batch_rel_abs_pose != []:
                         ### Run the img segmentation model to get the ground-projected semantic segmentation
-                        batch_abs_poses = torch.tensor(abs_poses).to(self.device)
+                        batch_init_abs_poses = torch.tensor(
+                            [[self._occ_georef._anchor_sim_pose]] * batch_size,
+                            dtype=torch.float16,
+                            device=self.device,
+                        )
+                        batch_abs_poses = batch_init_abs_poses
                         batch_rel_abs_pose = torch.cat(batch_rel_abs_pose,dim=0)
 
                         batch_img = torch.cat(batch_img,dim=0)
@@ -1078,13 +1281,23 @@ class RLTrainer():
                         # do ground-projection, update the projected map
                         ego_grid_sseg_3 = utils.est_occ_from_depth(batch_local3D_step, grid_dim=map_config['global_dim'], cell_size=map_config['cell_size'], 
                                                                                         device=self.device, occupancy_height_thresh=map_config['occupancy_height_thresh'])
+                        ego_grid_sseg_3 = GlobalOccGeoref.ego_to_fusion_grid(ego_grid_sseg_3)
+                        ego_sem_grid = GlobalOccGeoref.ego_to_fusion_grid(pred_ego_sseg[:, 0])
 
                         # Transform the ground projected egocentric grids to geocentric using relative pose
                         occup_grid_sseg = sg_map_global.spatialTransformer(grid=ego_grid_sseg_3, pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
-                        semantic_grid_sseg = sg_map_global.spatialTransformer(grid=pred_ego_sseg[:,0], pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
+                        semantic_grid_sseg = sg_map_global.spatialTransformer(grid=ego_sem_grid, pose=batch_rel_abs_pose, abs_pose=batch_abs_poses)
 
                         # step_geo_grid contains the map snapshot every time a new observation is added
                         global_step_occup_grid_sseg, global_step_segm_grid_sseg = sg_map_global.update_proj_grid_bayes(occup_grid_sseg.unsqueeze(1),semantic_grid_sseg.unsqueeze(1))
+
+                        encoded_global_occ = self._occ_georef.encode(
+                            sg_map_global.occupancy_grid,
+                            map_config,
+                            self._current_odom_frame,
+                        )
+                        if encoded_global_occ:
+                            self._latest_occupancy_grid = encoded_global_occ
 
                     self.policy.net(
                         mode = "feature_field",
@@ -1102,71 +1315,54 @@ class RLTrainer():
                     step_occup_grid_maps = utils.crop_grid(grid=step_occup_grid_sseg, crop_size=map_config['grid_dim'])
                     step_segm_grid_maps = utils.crop_grid(grid=step_segm_grid_sseg, crop_size=map_config['grid_dim'])               
 
-                    predicted_occup_grid_maps =  self.policy.net.module.occupancy_map_predictor(step_occup_grid_maps.unsqueeze(1))
+                    predicted_occup_grid_maps = self.policy.net.module.occupancy_map_predictor(
+                        step_occup_grid_maps.unsqueeze(1)
+                    )
                     step_segm_occup_grid_maps = torch.cat((step_segm_grid_maps,predicted_occup_grid_maps),dim=-3)
                     predicted_segm_grid_maps = self.policy.net.module.semantic_map_predictor(step_segm_occup_grid_maps.unsqueeze(1))
                     step_segm_occup_grid_maps = torch.cat((predicted_segm_grid_maps.unsqueeze(1),predicted_occup_grid_maps.unsqueeze(1)),dim=-3)
                     waypoint_grid_maps = self.policy.net.module.waypoint_predictor(step_segm_occup_grid_maps).view(batch_size,1,map_config['grid_dim'][0],map_config['grid_dim'][1]).squeeze(1)
 
-                    # 1. 定义保存路径 (建议放在循环外部，或者作为类的属性)
                     save_dir = self.config['PATHS']['output_dir']
-                    if not os.path.exists(save_dir):
-                        os.makedirs(save_dir)
-                    for b in range(self.batch_size):     
-                        # 如果不需要实时弹窗显示，建议注释掉 plt.ion() 和 plt.pause()，并使用 plt.ioff()
-                        plt.ion() 
-                        plt.clf()
-                    
-                        # 设置画布大小，防止保存时图片太小挤在一起
-                        fig = plt.gcf()
-                        fig.set_size_inches(12, 10) # 设置宽12英寸，高10英寸
+                    if self._save_step_viz():
+                        os.makedirs(save_dir, exist_ok=True)
+                        for b in range(self.batch_size):
+                            plt.clf()
+                            fig = plt.gcf()
+                            fig.set_size_inches(12, 10)
+                            plt.subplots_adjust(wspace=0.3, hspace=0.3)
 
-                        plt.subplots_adjust(left=None, bottom=None, right=None, top=None, wspace=0.3, hspace=0.3)
-                    
-                        # --- 1. RGB ---
-                        plt.subplot(2, 2, 1)
-                        plt.imshow(viz_img)
-                        plt.title('RGB Observation')
-                        plt.axis('off') # 可选：关闭坐标轴刻度，图片更干净
+                            plt.subplot(2, 2, 1)
+                            plt.imshow(viz_img)
+                            plt.title('RGB Observation')
+                            plt.axis('off')
 
-                        # --- 2. Depth ---
-                        plt.subplot(2, 2, 2)
-                        # 确保 viz_depth 数据范围正确
-                        if viz_depth.max() <= 1.0: 
-                             viz_depth_vis = (viz_depth * 255).astype(np.uint8)
-                        else:
-                             viz_depth_vis = viz_depth.astype(np.uint8)
-                        viz_depth_color = cv2.applyColorMap(viz_depth_vis, cv2.COLORMAP_JET)
-                        # OpenCV是BGR，Matplotlib是RGB，需要转换颜色通道，否则颜色会怪怪的
-                        viz_depth_color = cv2.cvtColor(viz_depth_color, cv2.COLOR_BGR2RGB)
-                        plt.imshow(viz_depth_color)
-                        plt.title('Depth Observation')
-                        plt.axis('off')
+                            plt.subplot(2, 2, 2)
+                            viz_depth_color = self._depth_colormap_rgb(viz_depth)
+                            plt.imshow(viz_depth_color)
+                            d = self._latest_depth_debug or {}
+                            plt.title(
+                                "Depth (m) "
+                                f"[{d.get('m_min', 0):.2f}, {d.get('m_max', 0):.2f}] "
+                                f"valid={d.get('valid_ratio', 0)*100:.0f}%"
+                            )
+                            plt.axis('off')
 
-                        # --- 3. Occupancy ---
-                        occup_image = viz_utils.get_tensor_imgSegm(predicted_occup_grid_maps, labels=3)
-                        plt.subplot(2, 2, 3)
-                        plt.imshow(occup_image)
-                        plt.title('Occupancy map')
-                        plt.axis('off')
+                            occup_image = viz_utils.get_tensor_imgSegm(predicted_occup_grid_maps, labels=3)
+                            plt.subplot(2, 2, 3)
+                            plt.imshow(occup_image)
+                            plt.title('Occupancy map')
+                            plt.axis('off')
 
-                        # --- 4. Semantic ---
-                        semantic_image = viz_utils.get_tensor_imgSegm(predicted_segm_grid_maps, labels=27)
-                        plt.subplot(2, 2, 4)
-                        plt.imshow(semantic_image)
-                        plt.title('Semantic map')
-                        plt.axis('off')
+                            semantic_image = viz_utils.get_tensor_imgSegm(predicted_segm_grid_maps, labels=27)
+                            plt.subplot(2, 2, 4)
+                            plt.imshow(semantic_image)
+                            plt.title('Semantic map')
+                            plt.axis('off')
 
-                        # --- 核心修改：保存图片 ---
-                        # 构造文件名：step_{时间步}_batch_{批次号}.png
-                        # 假设外层循环变量是 stepk
-                        file_name = f"step_{stepk:04d}_batch_{b:02d}.png"
-                        save_path = os.path.join(save_dir, file_name)
-                    
-                        # 保存图片
-                        plt.savefig(save_path, bbox_inches='tight', dpi=100)
-                        # print(f"Saved visualization to {save_path}")
-                        # print(f"batch_{stepk}_rel_abs_pose: {batch_rel_abs_pose[b].cpu().numpy().tolist()}")
+                            file_name = f"step_{stepk:04d}_batch_{b:02d}.png"
+                            save_path = os.path.join(save_dir, file_name)
+                            plt.savefig(save_path, bbox_inches='tight', dpi=100)
 
                     for b in range(batch_size):
                         waypoint_grid_maps[b] = waypoint_grid_maps[b] - waypoint_grid_maps[b].min()
@@ -1178,6 +1374,7 @@ class RLTrainer():
                             observe_environment=observe_environment,
                             timestamp=ts  # 若你已有 ts，可直接传 ts
                         )
+                        stepk += 1
                         continue
 
                 
@@ -1191,6 +1388,7 @@ class RLTrainer():
                                 status="keep_subgoal",
                                 timestamp=ts
                             )
+                            stepk += 1
                             continue
                         else:
                             print(f"Step{stepk}, distance to subgoal: {distance_to_subgoal:.2f}m, continue planning.")
@@ -1284,48 +1482,58 @@ class RLTrainer():
                         batch_distance_idxes.append(distance_idx)
 
 
-                
-                    for b in range(batch_size):            
+                    if self._save_detailed_viz():
+                        os.makedirs(save_dir, exist_ok=True)
+                        for b in range(batch_size):
+                            plt.cla()
+                            plt.imshow(waypoint_grid_maps[b].cpu().numpy())
+                            fig = plt.gcf()
+                            plt.margins(0, 0)
+                            fig.savefig(
+                                os.path.join(save_dir, f"heatmap_{stepk}.png"),
+                                dpi=500,
+                                bbox_inches='tight',
+                            )
 
-                        plt.cla()
-                        plt.imshow(waypoint_grid_maps[b].cpu().numpy())
+                            save_img_dir = os.path.join(save_dir, f"predicted_occup_{stepk}_")
+                            viz_utils.write_tensor_imgSegm(
+                                predicted_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3
+                            )
 
-                        fig = plt.gcf()
-                        plt.margins(0,0)
-                        fig.savefig("example/"+'heatmap_'+str(stepk)+'.png', dpi=500, bbox_inches='tight')
-                        plt.show()
+                            save_img_dir = os.path.join(save_dir, f"predicted_semantic_{stepk}_")
+                            viz_utils.write_tensor_imgSegm(
+                                predicted_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27
+                            )
 
-                        ################################## 
-                        save_img_dir = "example/" + 'predicted_occup_' + str(stepk) +'_'
-                        viz_utils.write_tensor_imgSegm(predicted_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3)
+                            save_img_dir = os.path.join(save_dir, f"occup_{stepk}_")
+                            viz_utils.write_tensor_imgSegm(
+                                step_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3
+                            )
 
-                        save_img_dir = "example/" + 'predicted_semantic_' + str(stepk) +'_'
-                        viz_utils.write_tensor_imgSegm(predicted_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27)
+                            save_img_dir = os.path.join(save_dir, f"semantic_{stepk}_")
+                            viz_utils.write_tensor_imgSegm(
+                                step_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27
+                            )
 
-                        save_img_dir = "example/" + 'occup_' + str(stepk) +'_'
-                        viz_utils.write_tensor_imgSegm(step_occup_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=3)
+                            save_img_dir = os.path.join(save_dir, f"segm{stepk}_")
+                            viz_utils.write_tensor_imgSegm(
+                                img_segm, save_img_dir, name="img_segm", t=stepk, labels=27
+                            )
 
+                            Image.fromarray(viz_img).save(os.path.join(save_dir, f"img_{stepk}.png"))
+                            Image.fromarray(self._depth_colormap_rgb(viz_depth)).save(
+                                os.path.join(save_dir, f"depth_{stepk}.png")
+                            )
 
-                        save_img_dir = "example/" + 'semantic_' + str(stepk) +'_'
-                        viz_utils.write_tensor_imgSegm(step_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27)
-
-
-                        save_img_dir = "example/" + 'segm' + str(stepk) +'_'
-                        viz_utils.write_tensor_imgSegm(img_segm, save_img_dir, name="img_segm", t=stepk, labels=27)
-
-
-                        save_img_dir = "example/" + 'img_'
-                        im_path = save_img_dir + str(stepk) + ".png"
-                        Image.fromarray(viz_img).save(im_path)
-
-
-                        save_img_dir = "example/" + 'depth_'
-                        im_path = save_img_dir + str(stepk) + ".png"
-                        Image.fromarray((viz_depth * 255).astype(np.uint8)).save(im_path)
-                                       
-
-                        save_img_dir = "example/" + 'predicted_cwp_' + str(stepk) +'_'
-                        viz_utils.write_tensor_imgSegm(predicted_segm_grid_maps, save_img_dir, name="img_segm", t=stepk, labels=27, waypoints=selected_waypoints[b].cpu().to(torch.int64).numpy().tolist())
+                            save_img_dir = os.path.join(save_dir, f"predicted_cwp_{stepk}_")
+                            viz_utils.write_tensor_imgSegm(
+                                predicted_segm_grid_maps,
+                                save_img_dir,
+                                name="img_segm",
+                                t=stepk,
+                                labels=27,
+                                waypoints=selected_waypoints[b].cpu().to(torch.int64).numpy().tolist(),
+                            )
 
                 
                     # cand waypoint representation, need to be freezed
@@ -1422,6 +1630,7 @@ class RLTrainer():
                 cpu_a_t = a_t.cpu().numpy()
           
                 # make equiv action
+                nav_episode_done = False
                 for i, gmap in enumerate(self.gmaps):
                     if cpu_a_t[i] == 0 or stepk == self.max_len - 1 or no_vp_left[i]:
                         print("Stop.")
@@ -1436,6 +1645,7 @@ class RLTrainer():
 
                         print(batch_rel_abs_pose)
                         self._finish_episode(policy_net, batch_size)
+                        nav_episode_done = True
                         break
                     else:
                         ghost_vp = nav_inputs['gmap_vp_ids'][i][cpu_a_t[i]]
@@ -1461,3 +1671,11 @@ class RLTrainer():
                             status="new_subgoal",
                             timestamp=ts
                         )
+
+                if nav_episode_done:
+                    break
+                stepk += 1
+
+                if nav_episode_done:
+                    break
+                stepk += 1

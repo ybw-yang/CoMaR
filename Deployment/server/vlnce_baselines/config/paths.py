@@ -88,12 +88,16 @@ def build_trainer_config(config_path: Optional[os.PathLike] = None) -> Dict[str,
         "DEPLOYMENT": {
             "reuse_spatial_memory": deployment.get("reuse_spatial_memory", True),
             "skip_observe_when_reusing": deployment.get("skip_observe_when_reusing", True),
+            "save_step_viz": deployment.get("save_step_viz", False),
+            "save_detailed_viz": deployment.get("save_detailed_viz", False),
+            "occ_grid_debug": deployment.get("occ_grid_debug", False),
         },
         "CAMERA": {
             "fx": float(camera.get("fx", 606.53)),
             "fy": float(camera.get("fy", 321.41)),
             "width": int(camera.get("width", 640)),
             "height": int(camera.get("height", 480)),
+            "depth_unit": camera.get("depth_unit", "auto"),
         },
         "MODEL": {
             "task_type": model["task_type"],
