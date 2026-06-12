@@ -16,7 +16,7 @@ ros:
   odom_topic: "/odom"
   path_topic: "/viplanner/path/world_frame"
   occupancy_topic: "/comar/occupancy_grid"
-  goal_marker_topic: "/comar/goal_marker"
+  goal_pose_topic: "/goal_pose"
   stop_topic: "/stop"
   instruction_topic: "/vln/instruction"
 
